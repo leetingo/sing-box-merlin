@@ -1,0 +1,25 @@
+# Local router data and credentials
+*.json
+*.jsonc
+*.conf
+*.srs
+*.db
+*.log
+*.key
+*.pem
+*.secret
+.env
+.env.*
+rules/
+rules-router/
+backups/
+*.tgz
+*.tar
+*.tar.gz
+*.zip
+
+# Build output
+/singbox/bin/
+/sbhelper/sbhelper
+/dist/
+.DS_Store
