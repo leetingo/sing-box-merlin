@@ -1377,6 +1377,7 @@ function loadWebUiContext(initialSettings = {}) {
   const alerts = [];
   let submitted = 0;
   let checkboxes = [];
+  let focused;
 
   const makeEl = (id) => ({
     id,
@@ -1387,53 +1388,25 @@ function loadWebUiContext(initialSettings = {}) {
     textContent: "",
     className: "",
     style: { display: "" },
+    focus() { focused = id; },
+    getAttribute(name) { return this[name]; },
+    setAttribute(name, value) { this[name] = value; },
     submit() {
       submitted += 1;
     },
   });
   const elements = new Map();
-  for (const id of [
-    "runState",
-    "ipv6State",
-    "errorRow",
-    "errorState",
-    "scopeState",
-    "rmemState",
-    "modeState",
-    "perfState",
-    "configState",
-    "envState",
-    "upgradeBtn",
-    "apiLink",
-    "apiSecret",
-    "apiNote",
-    "singbox_enable",
-    "singbox_self",
-    "singbox_ipv6",
-    "singbox_rmem",
-    "singbox_cn_bypass",
-    "singbox_extra",
-    "clientWarn",
-    "ovr_route_mode",
-    "ovr_log_level",
-    "ovr_block_quic",
-    "ovr_ipv6_strategy",
-    "ovr_mixed_enable",
-    "ovr_mixed_port",
-    "ovr_mixed_user",
-    "ovr_mixed_pass",
-    "ovr_mixed_clear_auth",
-    "mixedDetails",
-    "routeModeHint",
-    "dnsStrategyHint",
-    "logLevelHint",
-    "amng_custom",
-    "action_script",
-    "current_page",
-    "next_page",
-    "applyForm",
-  ]) {
-    elements.set(id, makeEl(id));
+  const tabs = [];
+  for (const [tag, id] of asp.split("</head>")[1].matchAll(/<\w+\b[^>]*\sid="([^"]+)"[^>]*>/g)) {
+    assert.ok(!elements.has(id), `duplicate element id: ${id}`);
+    const element = makeEl(id);
+    element.hidden = /\shidden\b/.test(tag);
+    if (tag.includes('role="tab"')) {
+      element.setAttribute("aria-controls", tag.match(/aria-controls="([^"]+)"/)[1]);
+      element.setAttribute("aria-selected", tag.match(/aria-selected="([^"]+)"/)[1]);
+      tabs.push(element);
+    }
+    elements.set(id, element);
   }
   const rmemSelect = asp.match(/<select\b[^>]*\bid="singbox_rmem"[^>]*>([\s\S]*?)<\/select>/)[1];
   const rmemOptions = Array.from(rmemSelect.matchAll(/<option value="([^"]+)"/g), (match) => match[1]);
@@ -1457,7 +1430,11 @@ function loadWebUiContext(initialSettings = {}) {
     window: { location: { pathname: "/user1.asp" }, setInterval() {}, setTimeout() {} },
     document: {
       getElementById: (id) => elements.get(id) ?? null,
-      querySelectorAll: (sel) => (sel === "#clientTable input[type=checkbox]" ? checkboxes : []),
+      querySelectorAll(sel) {
+        if (sel === "#clientTable input[type=checkbox]") return checkboxes;
+        if (sel === "#sbTabs [role=tab]") return tabs;
+        return [];
+      },
     },
     alert: (msg) => alerts.push(msg),
     showLoading() {},
@@ -1486,6 +1463,7 @@ function loadWebUiContext(initialSettings = {}) {
     sandbox,
     elements,
     alerts,
+    getFocused: () => focused,
     getSubmitted: () => submitted,
     setCheckboxes: (list) => {
       checkboxes = list;
@@ -1505,6 +1483,89 @@ function loadWebUiContext(initialSettings = {}) {
     },
   };
 }
+
+test("singbox.asp switches tabs by keyboard and opens the tab with invalid settings", () => {
+  const { sandbox, elements, getFocused, getSubmitted } = loadWebUiContext();
+  const tabs = sandbox.document.querySelectorAll("#sbTabs [role=tab]");
+  assert.equal(tabs.length, 5);
+  const checkTab = (id) => {
+    for (const tab of tabs) {
+      const panel = elements.get(tab.getAttribute("aria-controls"));
+      assert.equal(panel.hidden, tab.id !== id);
+      assert.equal(tab.getAttribute("aria-selected"), String(tab.id === id));
+    }
+  };
+  checkTab("sb-tab-groups");
+  sandbox.sbShowTab(tabs[0]);
+  for (const [key, next] of [["ArrowLeft", 4], ["ArrowRight", 0], ["End", 4], ["Home", 0]]) {
+    let prevented = false;
+    sandbox.sbTabKey({ key, target: elements.get(getFocused()), preventDefault() { prevented = true; } });
+    assert.ok(prevented);
+    assert.equal(getFocused(), tabs[next].id);
+    checkTab(tabs[next].id);
+  }
+
+  const extra = elements.get("singbox_extra");
+  extra.value = "invalid";
+  sandbox.sbMarkPending(extra);
+  sandbox.applySettings();
+  checkTab("sb-tab-devices");
+  assert.equal(getFocused(), "singbox_extra");
+  assert.equal(getSubmitted(), 0);
+  assert.equal(elements.get("sbPending").hidden, false);
+  extra.value = "192.0.2.8";
+  sandbox.applyOverrideStatus({ mixed_enable: true });
+  sandbox.markMixedDirty();
+  elements.get("ovr_mixed_port").value = "9090";
+  sandbox.applySettings();
+  checkTab("sb-tab-settings");
+  assert.equal(getSubmitted(), 0);
+  elements.get("ovr_mixed_port").value = "7890";
+  sandbox.applySettings();
+  assert.equal(getSubmitted(), 1);
+  assert.equal(elements.get("sbPending").hidden, true);
+  assert.equal(JSON.parse(elements.get("amng_custom").value).singbox_clients, extra.value);
+});
+
+test("singbox.asp keeps filtered addresses and distinguishes saved scope from draft selections", () => {
+  const ui = loadWebUiContext();
+  const { sandbox, elements } = ui;
+  const rows = [{ textContent: "Office 192.0.2.10 aa:bb:cc:dd:ee:ff" }, { textContent: "NAS 192.0.2.11" }];
+  sandbox.clientsLoaded = true;
+  elements.get("clientTable").rows = rows;
+  ui.setCheckboxes([{ checked: true, value: "192.0.2.11" }]);
+  for (const query of ["office", "192.0.2.10", "AA:BB:CC", "absent", ""]) {
+    elements.get("clientSearch").value = query;
+    sandbox.sbFilterClients();
+    assert.equal(rows[0].hidden, query === "absent");
+    assert.equal(rows[1].hidden, query !== "");
+    assert.equal(elements.get("clientEmpty").hidden, query !== "absent");
+    assert.deepEqual(Array.from(sandbox.collectClients()), ["192.0.2.11"]);
+  }
+  sandbox.updateClientWarning();
+  assert.match(elements.get("choiceCount").textContent, /1 个地址/);
+  const status = {
+    config: {}, clients: "192.0.2.7 192.0.2.8", self: "1",
+    running: true, firewall: true, connections: 0, rss_kb: 32768, uptime_s: 90060,
+  };
+  ui.setStatusPayload(status);
+  sandbox.refreshStatus();
+  assert.equal(elements.get("runState").textContent, "运行中");
+  assert.equal(String(elements.get("scopeCount").textContent), "3");
+  assert.equal(elements.get("scopeState").hidden, true);
+  sandbox.sbToggleScope();
+  assert.equal(elements.get("scopeState").hidden, false);
+  assert.equal(elements.get("scopeToggle").getAttribute("aria-expanded"), "true");
+  assert.match(elements.get("scopeState").textContent, /192\.0\.2\.8.*路由器/);
+  assert.equal(String(elements.get("connections").textContent), "0");
+  assert.equal(String(elements.get("memory").textContent), "32");
+  assert.equal(elements.get("uptime").textContent, "1天 1时 1分");
+  ui.setStatusPayload({ ...status, running: false });
+  sandbox.refreshStatus();
+  assert.equal(elements.get("memoryUnit").hidden, true);
+  assert.equal(elements.get("connections").textContent, "—");
+  assert.equal(elements.get("scopeState").hidden, false);
+});
 
 test("singbox.asp saves buffer sizes and mainland bypass independently of kernel status", () => {
   const ui = loadWebUiContext({ other_addon: "keep" });
