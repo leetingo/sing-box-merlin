@@ -71,8 +71,15 @@ fi
 ssh ${SSH_OPTS:-} "$TARGET" '
 	set -eu
 	umask 077
-	pkg=$(mktemp /tmp/singbox-bundle.XXXXXXXX)
-	trap "rm -f \"\$pkg\"" EXIT
+	if command -v mktemp >/dev/null 2>&1; then
+		dir=$(mktemp -d /tmp/singbox-bundle.XXXXXXXX)
+	else
+		# 进程号可预测。先独占创建目录，避免沿用已有文件。
+		dir=/tmp/singbox-bundle.$$
+		mkdir "$dir"
+	fi
+	pkg=$dir/bundle.tgz
+	trap "rm -f \"\$pkg\"; rmdir \"\$dir\"" EXIT
 	cat > "$pkg"
 	sh /jffs/addons/singbox/singbox.sh install-bundle "$pkg"
 ' < "$BUNDLE"
