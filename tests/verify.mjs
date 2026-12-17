@@ -695,6 +695,10 @@ test("syntax checks pass for all JS, shell, and ASP script blocks", () => {
   new vm.Script(jsSource, { filename: "singbox.asp" });
 });
 
+test("sbhelper aggregates connection snapshots and limits public fields", () => {
+  execFileSync("go", ["test", "./..."], { cwd: path.join(REPO_ROOT, "sbhelper"), stdio: "inherit" });
+});
+
 test("singbox.sh build_run_config_to injects plugin inbounds per IPv6 mode and rejects port conflicts", (t) => {
   const h = createMerlinHarness(t);
   const userInbounds = [
@@ -1388,6 +1392,10 @@ function loadWebUiContext(initialSettings = {}) {
     textContent: "",
     className: "",
     style: { display: "" },
+    append(...nodes) {
+      (this.children ??= []).push(...nodes);
+      this.textContent += nodes.map((node) => typeof node === "string" ? node : node.textContent).join("");
+    },
     focus() { focused = id; },
     getAttribute(name) { return this[name]; },
     setAttribute(name, value) { this[name] = value; },
@@ -1429,6 +1437,7 @@ function loadWebUiContext(initialSettings = {}) {
     TextEncoder: globalThis.TextEncoder,
     window: { location: { pathname: "/user1.asp" }, setInterval() {}, setTimeout() {} },
     document: {
+      createElement: () => makeEl(""),
       getElementById: (id) => elements.get(id) ?? null,
       querySelectorAll(sel) {
         if (sel === "#clientTable input[type=checkbox]") return checkboxes;
@@ -1527,6 +1536,89 @@ test("singbox.asp switches tabs by keyboard and opens the tab with invalid setti
   assert.equal(JSON.parse(elements.get("amng_custom").value).singbox_clients, extra.value);
 });
 
+test("singbox.asp distinguishes missing latency samples from a zero reading", () => {
+  const { sandbox } = loadWebUiContext();
+  const group = { delay: { fast: 0, slow: 187, missing: null, invalid: -1 } };
+  const read = (name) => sandbox.delayText(sandbox.nodeDelay(group, name));
+  assert.equal(read("fast"), "<1 ms");
+  assert.equal(read("slow"), "187 ms");
+  for (const name of ["missing", "invalid", "unknown", "constructor"]) {
+    assert.equal(read(name), "—");
+  }
+  assert.equal(sandbox.nodeDelay({}, "fast"), null);
+});
+
+test("singbox.asp maps devices, matched rules and nodes without inventing paths", () => {
+  const { sandbox, elements } = loadWebUiContext();
+  sandbox.lastClients = [{ name: "ThinkPad", ip: "192.0.2.10" }];
+  const rows = [
+    { source: "192.0.2.10", rule: "domain", group: "Group", node: "Node A", count: 6 },
+    { source: "router", rule: "final", group: "Group", node: "Node B", count: 5 },
+    { source: "192.0.2.10", rule: "private", node: "direct", count: 4 },
+    { source: "", rule: "domain", group: "Group", node: "Node A", count: 2 },
+  ];
+  const [devices, rules, nodes] = sandbox.sbFlowColumns(rows);
+  assert.deepEqual(Array.from(devices, d => d.name), ["ThinkPad", "路由器", "其他来源"]);
+  assert.deepEqual(Array.from(rules, r => [r.name, r.sub]), [
+    ["Group", "域名规则"], ["Group", "默认路由"], ["私有地址", ""],
+  ]);
+  assert.deepEqual(Array.from(nodes, n => n.count), [8, 5, 4]);
+  assert.equal(devices[0].mask & rules[0].mask & nodes[0].mask, 1);
+  assert.equal(devices[0].mask & nodes[1].mask, 0);
+  assert.equal(devices[0].mask & rules[2].mask & nodes[2].mask, 4);
+  assert.equal(devices[2].mask & rules[0].mask & nodes[0].mask, 8);
+  for (const sample of [null, { running: true }, { running: true, flows: [] }, { running: false, flows: rows }]) {
+    elements.get("flowPanel").hidden = false;
+    sandbox.sbFlows.update(sample);
+    assert.equal(elements.get("flowPanel").hidden, true);
+  }
+});
+
+test("singbox.asp chooses device icons from the hostname with a generic fallback", () => {
+  const { sandbox } = loadWebUiContext();
+  for (const [name, expected] of [
+    ["ThinkPad", "laptop"], ["iPad", "tablet"], ["iPhone", "phone"], ["客厅 Apple TV", "tv"],
+    ["DS-NAS", "nas"], ["PlayStation 5", "game"], ["打印机", "printer"], ["HomePod", "speaker"],
+    ["", "device"], ["another-host", "device"],
+  ]) {
+    assert.equal(sandbox.sbDeviceKind(name), expected, name);
+  }
+});
+
+test("singbox.asp shares address selections across flow details and matching device rows", () => {
+  const { sandbox, elements, setCheckboxes, getSubmitted } = loadWebUiContext();
+  const mac = "aa:bb:cc:dd:ee:ff";
+  const ip = "192.0.2.2";
+  const choice = (type, value) => sandbox.sbAddressChoice("Lab", type, value, [mac]).children[0];
+  const master = [choice("IP", ip), choice("MAC", mac), choice("MAC", mac)];
+  const detail = [choice("IP", ip), choice("MAC", mac)];
+  elements.get("sb").querySelectorAll = () => [...master, ...detail];
+  setCheckboxes(master);
+  sandbox.clientsLoaded = true;
+  detail[0].checked = true;
+  detail[0].onchange();
+  assert.deepEqual(Array.from(sandbox.collectClients()), [ip, mac]);
+  detail[1].checked = false;
+  detail[1].onchange();
+  assert.deepEqual(master.map(el => el.checked), [true, false, false]);
+  master[1].checked = true;
+  master[1].onchange();
+  assert.equal(detail[1].checked, true);
+  assert.equal(master[2].checked, true);
+  assert.equal(getSubmitted(), 0);
+
+  const search = elements.get("clientSearch");
+  const rows = [ip, ip + "0"].map(value => ({ textContent: value, dataset: { ip: value } }));
+  elements.get("clientTable").rows = rows;
+  search.value = ip;
+  search.setAttribute("data-ip", ip);
+  sandbox.sbFilterClients();
+  assert.deepEqual(rows.map(r => r.hidden), [false, true]);
+  search.value = "192.0.";
+  sandbox.sbFilterClients();
+  assert.deepEqual(rows.map(r => r.hidden), [false, false]);
+});
+
 test("singbox.asp keeps filtered addresses and distinguishes saved scope from draft selections", () => {
   const ui = loadWebUiContext();
   const { sandbox, elements } = ui;
@@ -1560,10 +1652,21 @@ test("singbox.asp keeps filtered addresses and distinguishes saved scope from dr
   assert.equal(String(elements.get("connections").textContent), "0");
   assert.equal(String(elements.get("memory").textContent), "32");
   assert.equal(elements.get("uptime").textContent, "1天 1时 1分");
+  ui.setStatusPayload({ ...status, flows: null });
+  sandbox.refreshStatus();
+  assert.equal(elements.get("connections").textContent, "—");
+  for (const [seconds, expected] of [
+    [0, "<1分"], [59, "<1分"], [60, "1分"], [3600, "1时 0分"], [86400, "1天 0分"],
+  ]) {
+    ui.setStatusPayload({ ...status, uptime_s: seconds });
+    sandbox.refreshStatus();
+    assert.equal(elements.get("uptime").textContent, expected);
+  }
   ui.setStatusPayload({ ...status, running: false });
   sandbox.refreshStatus();
   assert.equal(elements.get("memoryUnit").hidden, true);
   assert.equal(elements.get("connections").textContent, "—");
+  assert.equal(elements.get("uptime").textContent, "—");
   assert.equal(elements.get("scopeState").hidden, false);
 });
 

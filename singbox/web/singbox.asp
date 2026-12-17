@@ -3,6 +3,7 @@
 <head>
 <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
 <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta http-equiv="Pragma" content="no-cache" />
 <meta http-equiv="Expires" content="-1" />
 <title>sing-box</title>
@@ -46,6 +47,16 @@ function make(tag, value, cls) {
   if (cls) node.className = cls;
   return node;
 }
+function nameField(tag, value, cls) {
+  if (value.length <= 20) return make(tag, value, cls);
+  var field = make(tag, undefined, cls);
+  var details = make("details");
+  var summary = make("summary", value);
+  summary.title = value;
+  details.appendChild(summary);
+  field.appendChild(details);
+  return field;
+}
 
 function sbShowTab(tab) {
   var tabs = document.querySelectorAll("#sbTabs [role=tab]");
@@ -71,7 +82,7 @@ function sbTabKey(event) {
   sbShowTab(tabs[index]);
 }
 function sbMarkPending(input) {
-  if (/^(singbox_|ovr_)/.test(input.id) || el("clientTable").contains(input)) {
+  if (/^(singbox_|ovr_)/.test(input.id) || el("clientTable").contains(input) || el("flowInfo").contains(input)) {
     el("sbPending").hidden = false;
   }
 }
@@ -79,6 +90,19 @@ function sbToggleScope() {
   var panel = el("scopeState");
   panel.hidden = !panel.hidden;
   el("scopeToggle").setAttribute("aria-expanded", String(!panel.hidden));
+}
+function showScope(clients, includeRouter) {
+  var items = (clients || "").split(/[\s,]+/).filter(Boolean);
+  if (includeRouter) items.push("路由器");
+  text("scopeCount", items.length);
+  var panel = el("scopeState");
+  if (!items.length) { panel.textContent = "未选择设备或路由器"; return; }
+  // 相同的采样不能打断用户选择或复制地址。
+  if (panel.textContent === items.join(" ")) return;
+  panel.textContent = "";
+  items.forEach(function (item, index) {
+    panel.append(index ? " " : "", make("span", item));
+  });
 }
 
 function initial() {
@@ -501,11 +525,14 @@ function upgradeSingbox() {
 }
 
 // ------------------------------------------------------------ 状态
-function fmtUptime(s) {
-  if (!(s >= 0)) return "—";
-  if (s < 60) return "<1 分";
+function showUptime(s) {
+  var output = el("uptime");
+  if (!(s >= 0)) { output.textContent = "—"; return; }
+  output.textContent = "";
   var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
-  return (d ? d + "天 " : "") + (h ? h + "时 " : "") + m + "分";
+  if (d) output.append(make("strong", d), make("small", "天"), " ");
+  if (h) output.append(make("strong", h), make("small", "时"), " ");
+  output.append(make("strong", s < 60 ? "<1" : m), make("small", "分"));
 }
 function refreshStatus() {
   var pollSeq = ++statusPollSeq;
@@ -532,11 +559,11 @@ function refreshStatus() {
         v6.textContent = "已停用"; v6.className = "";
       }
     }
-    var scope = (s.clients || "").split(/[\s,]+/).filter(Boolean);
-    if (s.self === "1") scope.push("路由器");
-    text("scopeCount", scope.length);
-    text("scopeState", scope.join("  ·  ") || "未选择设备或路由器");
-    text("sampleTime", sampled ? "采样于 " + sampled : "");
+    showScope(s.clients, s.self === "1");
+    text("sampleTime", sampled ? "采样 " + sampled.split(" ").pop() : "");
+    el("sampleTime").dateTime = sampled.replace(" ", "T");
+    el("sampleTime").title = sampled;
+    el("sampleTime").setAttribute("aria-label", sampled ? "采样时间 " + sampled : "");
     var rmemBytes = Number(s.rmem_bytes);
     var rmemText = "";
     if (rmemBytes > 0) {
@@ -575,11 +602,16 @@ function refreshStatus() {
         modeEl.className = rm !== "rule" ? "warn" : "";
       }
     }
-    text("connections", s.running ? s.connections : "—");
+    sbFlows.update(s);
+    text("connections", s.running && s.flows !== null ? s.connections : "—");
     text("memory", s.running ? Math.round(s.rss_kb / 1024) : "—");
     el("memoryUnit").hidden = !s.running;
-    text("uptime", s.running ? fmtUptime(s.uptime_s) : "—");
+    showUptime(s.running ? s.uptime_s : -1);
     text("configState", s.config.sha256 ? (s.config.mtime + " · " + Math.round(s.config.size / 1024) + " KiB · SHA-256 " + s.config.sha256.slice(0, 8) + "…") : "未上传");
+    el("configState").title = s.config.sha256 || "";
+    text("groupHint", !s.config.sha256 ? "请先上传 JSON 配置，再启用代理。" :
+      s.enabled !== "1" ? "打开下方的「启用代理」，再点击「应用设置」。" :
+      !s.running ? "服务未运行。请在「日志」中查看启动结果。" : "请检查配置文件中是否有策略组。");
     el("openPanelBtn").disabled = !s.api;
     el("copyBtn").disabled = !s.api;
     text("panelLabel", s.api && !s.api.ui ? "打开 API" : "打开面板");
@@ -599,19 +631,80 @@ function refreshStatus() {
   }).fail(function () {
     if (pollSeq < latestStatusPollSeq) return;
     latestStatusPollSeq = pollSeq;
+    sbFlows.update(null);
     text("runState", "无法读取状态");
     el("runState").className = "bad";
   });
 }
 
 // ------------------------------------------------------------ 设备
+function sbSvg(tag, attrs) {
+  var node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  Object.keys(attrs).forEach(function (key) { node.setAttribute(key, attrs[key]); });
+  return node;
+}
+var sbGlyphs = {
+  laptop: "M4 16V5h16v11M2 17h20l-2 3H4zM10 17h4",
+  phone: "M8 2h8q2 0 2 2v16q0 2-2 2H8q-2 0-2-2V4q0-2 2-2ZM10 19h4",
+  tablet: "M6 2h12q2 0 2 2v16q0 2-2 2H6q-2 0-2-2V4q0-2 2-2ZM11 19h2",
+  tv: "M2 5h20v13H2zM9 18l-3 3m9-3 3 3",
+  desktop: "M2 4h20v13H2zM12 17v4m-5 0h10",
+  nas: "M4 3h16v18H4zM4 12h16M8 7.5h4m-4 9h4m4-9h.1m-.1 9h.1",
+  game: "M8 6h8c3 0 4 2 5 6l1 5c.5 3-2 4-4 2l-3-3H9l-3 3c-2 2-4.5 1-4-2l1-5c1-4 2-6 5-6ZM6 11h4m-2-2v4m7-1h.1m2.4-2h.1",
+  speaker: "M5 2h14v20H5zM12 10a4 4 0 1 0 .01 0M11 6h2",
+  printer: "M6 8V3h12v5M6 17H2V8h20v9h-4M6 14h12v7H6zM17 11h1",
+  camera: "M4 6h16v12H4zM12 9a3 3 0 1 0 .01 0M8 21h8m-4-3v3",
+  router: "M4 13h16q2 0 2 2v4q0 1-1 1H3q-1 0-1-1v-4q0-2 2-2ZM5 13V4m14 9V4M6 16.5h1m3 0h1",
+  device: "M3 4h18v12H3zM8 20h8m-4-4v4M7 8h.1m3 0h.1"
+};
+function sbDeviceKind(name) {
+  if (/ipad|tablet|(?:^|[\W_])pad\b|平板/i.test(name)) return "tablet";
+  if (/apple[\s_-]*tv|smart[\s_-]*tv|(?:^|[\W_])tv(?:[\W_]|$)|电视|盒子|chromecast/i.test(name)) return "tv";
+  if (/iphone|pixel|galaxy|android|redmi|oneplus|手机/i.test(name)) return "phone";
+  if (/macbook|thinkpad|laptop|notebook|笔记本/i.test(name)) return "laptop";
+  if (/synology|qnap|(?:^|[\W_])nas(?:[\W_\d]|$)|diskstation|存储|群晖/i.test(name)) return "nas";
+  if (/xbox|playstation|nintendo|(?:^|[\W_])ps[345]|游戏机/i.test(name)) return "game";
+  if (/homepod|sonos|speaker|音响|音箱/i.test(name)) return "speaker";
+  if (/print|打印机/i.test(name)) return "printer";
+  if (/camera|webcam|摄像/i.test(name)) return "camera";
+  if (/router|openwrt|路由器/i.test(name)) return "router";
+  if (/imac|mac[\s_-]*(?:mini|studio)|desk(?:top|mini)|(?:^|[\W_])pc(?:[\W_]|$)|台式/i.test(name)) return "desktop";
+  return "device";
+}
+function sbDeviceIcon(name) {
+  var kind = sbDeviceKind(name);
+  var svg = sbSvg("svg", {viewBox:"0 0 24 24", "class":"device-icon", "data-kind":kind, "aria-hidden":"true"});
+  svg.appendChild(sbSvg("path", {d:sbGlyphs[kind]}));
+  return svg;
+}
+function sbAddressChoice(name, type, value, chosen) {
+  var label = make("label", undefined, "address");
+  label.setAttribute("data-kind", type);
+  var box = make("input");
+  box.setAttribute("aria-label", name + " 的 " + type + " 地址 " + value);
+  box.type = "checkbox";
+  box.value = value;
+  box.checked = chosen.indexOf(value) >= 0;
+  box.onchange = function () {
+    // 同一 MAC 可能出现在多行。提交时只读取设备表。
+    el("sb").querySelectorAll(".address input").forEach(function (other) {
+      if (other.value === value) other.checked = box.checked;
+    });
+    updateClientWarning();
+  };
+  label.append(box, make("span", value));
+  return label;
+}
 function sbFilterClients() {
   if (!clientsLoaded) return;
-  var query = el("clientSearch").value.trim().toLowerCase();
+  var search = el("clientSearch");
+  var query = search.value.trim().toLowerCase();
+  var exact = query && search.getAttribute("data-ip") === query;
+  if (!exact) search.setAttribute("data-ip", "");
   var rows = el("clientTable").rows;
   var count = 0;
   for (var i = 0; i < rows.length; i++) {
-    rows[i].hidden = rows[i].textContent.toLowerCase().indexOf(query) < 0;
+    rows[i].hidden = exact ? rows[i].dataset.ip !== query : rows[i].textContent.toLowerCase().indexOf(query) < 0;
     if (!rows[i].hidden) count++;
   }
   text("clientCount", query ? count + " / " + rows.length : rows.length);
@@ -624,31 +717,31 @@ function refreshClients() {
     // 刷新期间用户仍能编辑。收到响应后再读取当前选择，保留尚未应用的地址。
     var chosen = collectClients();
     var known = [];
-    function pick(value) {
+    function pick(value, type, name) {
       var td = document.createElement("td");
       if (!value) { td.textContent = "—"; return td; }
       known.push(value);
-      var label = document.createElement("label");
-      var box = document.createElement("input");
-      box.type = "checkbox"; box.value = value; box.checked = chosen.indexOf(value) >= 0;
-      box.onchange = updateClientWarning;
-      label.appendChild(box);
-      label.appendChild(make("span", value));
-      td.appendChild(label);
+      td.appendChild(sbAddressChoice(name, type, value, chosen));
       return td;
     }
     var body = el("clientTable");
     while (body.firstChild) body.removeChild(body.firstChild);
     list.forEach(function (c) {
       var tr = document.createElement("tr");
+      tr.dataset.ip = (c.ip || "").toLowerCase();
       var mac = validMac((c.mac || "").toLowerCase()) ? c.mac.toLowerCase() : "";
-      var nameTd = make("td", c.name || "—"); nameTd.title = c.name || "";
-      tr.appendChild(nameTd); tr.appendChild(pick(c.ip)); tr.appendChild(pick(mac));
+      var name = c.name || "未命名设备";
+      var cell = make("td");
+      var identity = make("div", undefined, "device-name");
+      identity.append(sbDeviceIcon(name), nameField("div", name, "grow"));
+      cell.appendChild(identity);
+      tr.append(cell, pick(c.ip, "IP", name), pick(mac, "MAC", name));
       body.appendChild(tr);
     });
     el("singbox_extra").value = chosen.filter(function (ip) { return known.indexOf(ip) < 0; }).join(" ");
     clientsLoaded = true;
     sbFilterClients();
+    sbFlows.redraw();
     updateClientWarning();
   }).fail(function () {
     if (clientsLoaded) setNote("设备列表刷新失败，已保留当前选择");
@@ -656,30 +749,232 @@ function refreshClients() {
   });
 }
 
+// ------------------------------------------------------------ 连接流向
+var sbFlowRules = {
+  ruleset:"规则集", domain:"域名规则", private:"私有地址", ip:"IP 规则", source:"来源规则",
+  port:"端口规则", protocol:"协议规则", final:"默认路由", compound:"组合规则", other:"其他规则"
+};
+function sbFlowSource(ip) {
+  if (ip === "router") return {name:"路由器", sub:"本机"};
+  if (!ip) return {name:"其他来源", sub:"未识别"};
+  var client = lastClients.find(function (item) { return item.ip === ip; });
+  return {name:client && client.name || "未命名设备", sub:ip, client:client};
+}
+function sbFlowColumns(rows) {
+  var columns = [[], [], []];
+  // 每一位对应本页的一条路径。两列相邻项有共同路径时才连线。
+  function add(col, key, name, sub, row, i) {
+    var item = columns[col].find(function (v) { return v.key === key; });
+    if (!item) {
+      item = {key:key, name:name, sub:sub, count:0, mask:0};
+      columns[col].push(item);
+    }
+    item.count += row.count;
+    item.mask |= 1 << i;
+  }
+  rows.forEach(function (r, i) {
+    var src = sbFlowSource(r.source);
+    var rule = sbFlowRules[r.rule] || sbFlowRules.other;
+    add(0, r.source, src.name, src.sub, r, i);
+    add(1, JSON.stringify([r.rule, r.group]), r.group || rule, r.group ? rule : "", r, i);
+    add(2, r.node, r.node, "", r, i);
+  });
+  return columns;
+}
+var sbFlows = (function () {
+  var flows = [], total = 0, page = 0, pageSize = 6, signature = "", selected = "";
+  function highlight(mask) {
+    var items = el("flowMap").querySelectorAll("[data-mask]");
+    for (var i = 0; i < items.length; i++) {
+      items[i].classList.toggle("dim", !!mask && !(items[i].dataset.mask & mask));
+    }
+  }
+  function showDetails(key, rows) {
+    selected = key;
+    var info = el("flowInfo");
+    info.textContent = "";
+    var match = null;
+    el("flowMap").querySelectorAll("button").forEach(function (b) {
+      var active = b.dataset.key === key;
+      b.setAttribute("aria-pressed", String(active));
+      if (active) match = b;
+    });
+    info.hidden = !match;
+    highlight(match && match.dataset.mask);
+    if (!match) { selected = ""; return; }
+    rows.forEach(function (r, i) {
+      if (!(match.dataset.mask & (1 << i))) return;
+      var src = sbFlowSource(r.source);
+      var source = match.dataset.source && src.client && src.client.name ? src.name : src.name + " " + src.sub;
+      var parts = [source, sbFlowRules[r.rule] || sbFlowRules.other];
+      if (r.group) parts.push(r.group);
+      parts.push(r.node);
+      var line = make("div", undefined, "line between");
+      var path = make("span", undefined, "flow-steps");
+      parts.forEach(function (part, index) {
+        path.appendChild(make("span", (index ? " → " : "") + part));
+      });
+      line.append(path, make("span", r.count + " 条"));
+      info.appendChild(line);
+    });
+    if (match.dataset.source) {
+      var src = sbFlowSource(match.dataset.source);
+      if (src.client) {
+        var controls = make("div", undefined, "flow-choices");
+        var chosen = collectClients();
+        var mac = (src.client.mac || "").toLowerCase();
+        controls.append(make("span", "接管"), sbAddressChoice(src.name, "IP", src.client.ip, chosen));
+        if (validMac(mac)) controls.appendChild(sbAddressChoice(src.name, "MAC", mac, chosen));
+        var jump = make("button", "查看设备", "plain");
+        jump.type = "button";
+        jump.onclick = function () {
+          sbShowTab(el("sb-tab-devices"));
+          el("clientSearch").value = src.client.ip;
+          el("clientSearch").setAttribute("data-ip", src.client.ip.toLowerCase());
+          sbFilterClients();
+          el("clientSearch").select();
+        };
+        controls.appendChild(jump);
+        info.appendChild(controls);
+      }
+    }
+  }
+  function column(items, col, rows) {
+    var list = make("div", undefined, "flow-col");
+    items.forEach(function (item, i) {
+      var b = make("button", undefined, "flow-item");
+      b.type = "button";
+      b.dataset.key = col + ":" + item.key;
+      b.dataset.mask = item.mask;
+      if (col === 0) {
+        b.dataset.source = item.key;
+        b.appendChild(sbDeviceIcon(item.name));
+      }
+      if (col === 1) b.dataset.route = i;
+      var labels = make("span", undefined, "flow-label");
+      var sub = col === 2 ? item.count + " 条连接" : item.sub;
+      labels.appendChild(make("strong", item.name));
+      if (sub) labels.appendChild(make("small", sub));
+      b.appendChild(labels);
+      b.title = [item.name, item.sub, item.count + " 条连接"].filter(Boolean).join(" · ");
+      b.setAttribute("aria-label", b.title);
+      b.onclick = function () { showDetails(selected === b.dataset.key ? "" : b.dataset.key, rows); };
+      b.onmouseenter = b.onfocus = function () { if (!selected) highlight(item.mask); };
+      b.onmouseleave = b.onblur = function () { if (!selected) highlight(0); };
+      list.appendChild(b);
+    });
+    return list;
+  }
+  function wires(from, to, side, height) {
+    var svg = sbSvg("svg", {viewBox:"0 0 100 " + height, preserveAspectRatio:"none", "aria-hidden":"true"});
+    from.forEach(function (a, i) {
+      to.forEach(function (b, j) {
+        var mask = a.mask & b.mask;
+        if (!mask) return;
+        var route = side ? i : j;
+        var group = sbSvg("g", {"data-mask":mask, "data-route":route});
+        var y1 = (i + .5) * height / from.length;
+        var y2 = (j + .5) * height / to.length;
+        var d = "M0 " + y1 + " C46 " + y1 + " 54 " + y2 + " 100 " + y2;
+        var pulse = sbSvg("path", {d:d, pathLength:100, "class":"pulse"});
+        pulse.style.animationDelay = -(route * .72 + (side ? 1.6 : 0)) + "s";
+        group.append(sbSvg("path", {d:d, "class":"track"}), pulse);
+        svg.appendChild(group);
+      });
+    });
+    return svg;
+  }
+  function draw() {
+    var panel = el("flowPanel");
+    panel.hidden = !flows.length;
+    if (panel.hidden) { signature = selected = ""; page = 0; return; }
+    var pages = Math.ceil(flows.length / pageSize);
+    page = Math.min(pages - 1, page);
+    var rows = flows.slice(page * pageSize, (page + 1) * pageSize);
+    var count = rows.reduce(function (sum, row) { return sum + row.count; }, 0);
+    text("flowCount", (count === total ? count : count + " / " + total) + " 条连接");
+    el("flowPages").hidden = pages < 2;
+    el("flowPrev").disabled = page === 0;
+    el("flowNext").disabled = page === pages - 1;
+    text("flowPage", (page + 1) + " / " + pages);
+    var key = JSON.stringify(rows.map(function (r) { return [r, sbFlowSource(r.source).client]; }));
+    if (key === signature) return;
+    signature = key;
+    var cols = sbFlowColumns(rows);
+    var map = el("flowMap");
+    var height = Math.max(cols[0].length, cols[1].length, cols[2].length) * 52;
+    map.textContent = "";
+    map.style.height = height + "px";
+    map.append(column(cols[0], 0, rows), wires(cols[0], cols[1], 0, height),
+      column(cols[1], 1, rows), wires(cols[1], cols[2], 1, height), column(cols[2], 2, rows));
+    showDetails(selected, rows);
+  }
+  return {
+    update:function (s) {
+      flows = s && s.running && Array.isArray(s.flows) ? s.flows : [];
+      total = s && s.connections;
+      draw();
+    },
+    redraw:draw,
+    step:function (delta) { page += delta; selected = ""; draw(); },
+    toggle:function () {
+      var body = el("flowBody");
+      body.hidden = !body.hidden;
+      el("flowToggle").setAttribute("aria-expanded", String(!body.hidden));
+      el("flowControls").hidden = body.hidden;
+    },
+    pause:function () {
+      var paused = el("flowMap").classList.toggle("paused");
+      var b = el("flowPause");
+      b.title = paused ? "播放流向动画" : "暂停流向动画";
+      b.setAttribute("aria-label", b.title);
+      b.setAttribute("aria-pressed", String(paused));
+    }
+  };
+})();
+
+
 // ------------------------------------------------------------ 策略组
 function b64utf8(str) { return btoa(unescape(encodeURIComponent(str))); }
 function delayText(ms) { return ms === null || ms === undefined ? "—" : (ms === 0 ? "<1 ms" : ms + " ms"); }
+function nodeDelay(group, name) {
+  var ms = group.delay && group.delay[name];
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+}
 function refreshProxies() {
   $.getJSON(EXT + "proxies.json?_=" + Date.now()).done(function (groups) {
     var body = el("groupTable");
     while (body.firstChild) body.removeChild(body.firstChild);
     el("groupList").hidden = !groups.length;
     el("groupEmpty").hidden = !!groups.length;
-    text("groupMessage", "暂无策略组。请确认已上传配置并启用代理。");
+    text("groupMessage", "暂无策略组");
+    el("groupHint").hidden = false;
+    el("groupConfig").hidden = false;
+    el("groupRetry").hidden = true;
+    // 各行共用同一刻度。未测速的节点不参与比较。
+    var longest = groups.reduce(function (max, g) { return Math.max(max, nodeDelay(g, g.now) || 0); }, 0);
     groups.forEach(function (g) {
       var tr = document.createElement("tr");
-      var title = make("td", g.name, "group-name");
+      var title = nameField("th", g.name, "group-name");
+      title.scope = "row";
       var manual = g.type === "Selector";
-      title.appendChild(make("span", manual ? "手动" : (g.type === "URLTest" ? "自动" : g.type), manual ? "tag" : "tag auto"));
       tr.appendChild(title);
-      var cell = document.createElement("td");
-      var delay = make("td", delayText(g.delay[g.now]), g.delay[g.now] == null ? "" : "delay");
+      tr.appendChild(make("td", manual ? "手动" : (g.type === "URLTest" ? "自动" : g.type), "method"));
+      var cell = make("td", undefined, "node");
+      var ms = nodeDelay(g, g.now);
+      var delay = make("td", delayText(ms), "delay");
+      if (ms !== null && longest) {
+        delay.classList.add("measured");
+        delay.style.setProperty("--length", ms * 100 / longest + "%");
+        delay.title = "当前节点延迟，最长 " + longest + " ms";
+      }
       if (manual) {
+        var picker = make("div", undefined, "picker");
         var sel = document.createElement("select");
         sel.setAttribute("aria-label", g.name + " 的节点");
         g.all.forEach(function (name) {
           var o = document.createElement("option");
-          o.value = name; o.textContent = name === g.now ? name : name + "  " + delayText(g.delay[name]);
+          o.value = name; o.textContent = name === g.now ? name : name + "  " + delayText(nodeDelay(g, name));
           if (name === g.now) o.selected = true;
           sel.appendChild(o);
         });
@@ -687,15 +982,20 @@ function refreshProxies() {
         sel.title = g.now;
         sel.onchange = function () {
           sel.disabled = true;
+          sel.title = sel.value;
           delay.textContent = "—";
+          delay.classList.remove("measured");
+          delay.style.removeProperty("--length");
+          delay.title = "";
           postAction("restart_singboxsel", { singbox_sel: b64utf8(JSON.stringify({ g: g.name, n: sel.value })) })
-            .done(function () { setNote(g.name + " → " + sel.value); })
+            .done(function () { setNote("已提交切换请求，" + g.name + " → " + sel.value); })
             .fail(function () { setNote("节点切换请求提交失败"); })
             .always(function () { window.setTimeout(refreshProxies, 2000); });
         };
-        cell.appendChild(sel);
+        picker.appendChild(sel);
+        cell.appendChild(picker);
       } else {
-        cell.textContent = g.now || "—";
+        cell.appendChild(nameField("div", g.now || "—", "auto-node"));
       }
       tr.appendChild(cell);
       tr.appendChild(delay);
@@ -716,7 +1016,10 @@ function refreshProxies() {
   }).fail(function () {
     el("groupList").hidden = true;
     el("groupEmpty").hidden = false;
-    text("groupMessage", "无法读取策略组。请刷新重试。");
+    text("groupMessage", "无法读取策略组");
+    el("groupHint").hidden = true;
+    el("groupConfig").hidden = true;
+    el("groupRetry").hidden = false;
   });
 }
 
@@ -813,6 +1116,7 @@ function uploadConfig() {
       var size = Math.min(2999 - header.length - 10, room);
       if (size < 400) throw new Error("custom_settings.txt 空间不足");
       var total = Math.ceil(b64.length / size);
+      if (total > 400) throw new Error("配置超过 400 块上传上限。请使用 push.sh 推送。");
       var seq = 0;
       function next() {
         if (seq >= total) {
@@ -845,256 +1149,550 @@ function uploadConfig() {
 }
 </script>
 <style type="text/css">
-/* 固定梅林内容区宽度，避免长地址和节点名称撑开外层表格。 */
-#FormTitle{table-layout:fixed;width:760px !important;max-width:760px}
+/* 固件用表格定位侧栏。长节点名不能改变内容区宽度。 */
+#FormTitle {
+  width:760px !important; max-width:760px; table-layout:fixed; border:0; background:#191b1e
+}
 #sb {
-  --ink:#f0f6fa; --muted:#b5c9d4; --accent:#83dbff; --good:#75e4c1; --bad:#ffb4b1; --warn:#ffd286;
-  --panel:#30434d; --rule:#475d68; --base:#24343d; --input:#243740;
-  margin:0 4px 8px; padding:16px; border:1px solid #243139; border-radius:7px;
-  color:var(--ink); background:var(--base); font:14px/1.5 Arial,"PingFang SC","Microsoft YaHei",sans-serif;
-  text-align:left; font-variant-numeric:tabular-nums; color-scheme:dark; overflow-wrap:anywhere
+  --paper:#191b1e; --field:#23262b; --hover:#2a2e33; --line:#32363b; --edge:#454950;
+  --ink:#f5f5f4; --soft:#c3c6ca; --muted:#9fa5ad; --accent:#ff9659;
+  --good:#83d4a8; --warn:#ffc17c; --bad:#ff968d; --gutter:28px;
+  --mono:"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;
+  padding:0 var(--gutter); color:var(--ink); background:var(--paper); color-scheme:dark;
+  font:400 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  font-variant-numeric:tabular-nums; text-align:left; text-shadow:none; overflow-wrap:anywhere
 }
 #sb, #sb * {box-sizing:border-box}
-#sb [hidden], #sb :is(#coreVersion,#actionNote,#uploadState,#apiNote,#updateNote):empty {display:none}
-#sb :is(h2,p,pre,button,input,select) {margin:0; padding:0; text-shadow:none; letter-spacing:normal}
+#sb [hidden] {display:none !important}
+#sb :is(#coreVersion,#actionNote,#uploadState,#apiNote,#updateNote):empty {display:none}
+#sb :is(h1,h2,p,pre,button,input,select) {margin:0; padding:0; text-shadow:none; letter-spacing:normal}
 #sb h2 {font-size:15px; font-weight:600}
 #sb svg {
-  width:17px; height:17px; flex:none; fill:none; stroke:currentColor;
-  stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round
+  width:16px; height:16px; flex:none; fill:none; stroke:currentColor;
+  stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round
 }
-#sb .line, #sb .option {display:flex; align-items:center; gap:9px}
-#sb .between, #sb .option {justify-content:space-between}
+#sb .line, #sb .option, #sb .mast, #sb .identity, #sb .tabbar, #sb .sync, #sb .controls {
+  display:flex; align-items:center; gap:12px
+}
+#sb .between, #sb .option, #sb .mast, #sb .tabbar {justify-content:space-between}
 #sb .wrap {flex-wrap:wrap}
 #sb .grow {flex:1; min-width:0}
-#sb :is(button,input,select) {font:inherit; color:inherit; max-width:100%; box-shadow:none}
-#sb :is(button,input[type="button"]) {
-  display:inline-flex; align-items:center; justify-content:center; gap:6px; flex:none;
-  border:1px solid #5b7481; border-radius:5px; background:#364d59; color:var(--ink);
-  cursor:pointer; font-size:13px; padding:6px 13px; min-height:34px
+#sb :is(button,input,select) {
+  min-width:0; max-width:100%; color:inherit; font:inherit; font-size:13px; box-shadow:none
 }
-#sb button.plain {background:transparent; border-color:transparent; color:#c7d8e1; padding:6px 9px}
-#sb :is(button,input[type="button"]):enabled:hover {background:#405b68; border-color:#7d9ba9; color:white}
-#sb :is(button,input,select,pre):focus-visible {outline:2px solid var(--accent); outline-offset:2px}
-#sb :is(button,input,select):disabled {cursor:not-allowed; opacity:.56}
+#sb :is(button,input[type="button"]) {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  border:1px solid var(--edge); border-radius:5px; background:var(--field); color:var(--ink);
+  cursor:pointer; font-weight:500; padding:6px 13px; min-height:34px; white-space:nowrap
+}
+#sb button.plain, #sb button.test-btn {background:transparent; border-color:transparent; color:var(--soft); padding:5px 9px}
+#sb :is(button,input[type="button"]):enabled:hover {background:var(--hover); color:white}
+#sb :focus-visible {outline:2px solid var(--accent); outline-offset:2px}
+#sb :is(button,input,select):disabled {cursor:not-allowed; opacity:.6}
 #sb select, #sb input:is([type="text"],[type="search"],[type="password"]) {
-  background:var(--input); border:1px solid #59717c; border-radius:5px; padding:5px 9px; height:34px; font-size:13px
+  background:var(--field); border:1px solid var(--edge); border-radius:5px; padding:6px 10px; height:36px
 }
 #sb select {cursor:pointer; text-overflow:ellipsis}
-#sb input::placeholder {color:#aec1cb; opacity:1}
+#sb input::placeholder {color:var(--muted); opacity:1}
 #sb input[type="checkbox"] {cursor:pointer; accent-color:var(--accent); width:16px; height:16px; flex:none}
 #sb input[role="switch"] {
-  appearance:none; -webkit-appearance:none; display:flex; align-items:center; width:36px; height:20px;
-  border-radius:12px; background:#607480; border:1px solid #8296a0; padding:2px
+  appearance:none; -webkit-appearance:none; display:flex; align-items:center; width:34px; height:20px;
+  border-radius:12px; background:#464b53; border:1px solid #696e76; padding:2px
 }
-#sb input[role="switch"]::before {
-  content:""; width:14px; height:14px; border-radius:50%; background:#fff; box-shadow:0 1px 2px #0003
-}
+#sb input[role="switch"]::before {content:""; width:14px; height:14px; border-radius:50%; background:#fff}
 #sb input[role="switch"]:checked {background:var(--accent); border-color:var(--accent)}
-#sb input[role="switch"]:checked::before {transform:translateX(16px); background:#173743}
+#sb input[role="switch"]:checked::before {transform:translateX(14px); background:var(--paper)}
 @media (prefers-reduced-motion:no-preference) {
-  #sb input[role="switch"]::before {transition:transform .15s}
-  #sb button, #sb input[role="switch"] {transition:background-color .15s, border-color .15s}
+  #sb input[role="switch"]::before {transition:transform .14s ease-out}
+  #sb button, #sb select, #sb input[role="switch"] {transition:background-color .14s, border-color .14s, color .14s}
 }
-#sb .good, #sb .delay {color:var(--good)}
+#sb .good {color:var(--good)}
 #sb .bad {color:var(--bad)}
 #sb .warn, #sb #updateNote, #sb #apiNote {color:var(--warn)}
-#sb .overview {border:1px solid #47616c; border-radius:8px; background:linear-gradient(115deg,#2d4654,#2c444e 57%,#254b50)}
-#sb .health {position:relative; padding:18px 20px 16px; padding-right:255px}
-#sb .routes {position:absolute; right:12px; width:235px; height:84px; top:50%; transform:translateY(-50%); color:#78d7ed; stroke-width:1.35}
-#sb #runState {display:flex; align-items:center; font-size:20px; gap:11px; padding-left:4px}
-#sb #runState::before {content:""; width:9px; height:9px; background:currentColor; border-radius:50%; box-shadow:0 0 0 4px #bfe8fc1c}
-#sb #runState.good::before {box-shadow:0 0 0 4px #69ffce22,0 0 11px #69ffce42}
-#sb #coreVersion {font-size:12px; color:#d1e0e8; background:#ffffff11; padding:1px 7px; border-radius:4px}
-#sb .ipv6 {font-size:12px; color:#c2d2da; margin-left:4px}
-#sb #modeState {margin-top:6px; font-size:13px; color:#d3e4ed}
-#sb #modeState.warn {color:var(--warn)}
-#sb .metrics {display:grid; grid-template-columns:1fr 1fr 1.3fr 1fr; padding:14px 0; border-top:1px solid #ffffff24}
-#sb .metrics > *, #sb #scopeToggle {display:block; padding:0 20px; min-width:0; text-align:left}
-#sb .metrics > *+*, #sb #scopeToggle {border:0; border-left:1px solid #ffffff29; border-radius:0; background:none}
-#sb .metrics .line {font-size:12px; color:#c3d7e1; gap:7px}
-#sb .metrics svg {width:16px; height:16px; color:var(--accent)}
-#sb .metrics strong {display:inline-block; margin-top:5px; font-size:22px; line-height:28px; font-weight:600}
-#sb .metrics #uptime {font-size:18px}
-#sb .metrics small {font-size:12px; color:#c3d7e1; margin-left:1px}
-#sb .chevron {vertical-align:middle; margin-left:4px}
-#sb #scopeToggle:hover .line {color:var(--accent)}
-#sb #scopeToggle[aria-expanded="true"] .chevron {transform:rotate(180deg)}
-#sb #scopeState {max-height:150px; overflow:auto; padding:12px 20px; border-top:1px solid #ffffff24; font:12px/1.8 ui-monospace,Consolas,monospace}
-#sb #errorRow, #sb #clientWarn, #sb #actionNote {margin-top:12px; padding:10px 14px; border-radius:5px; font-size:13px}
-#sb #errorRow {color:#ffc7c4; background:#593940}
+
+#sb .mast {padding:23px 0 22px; border-bottom:1px solid var(--line)}
+#sb .identity {gap:9px}
+#sb .identity svg {width:26px; height:30px; fill:var(--accent); stroke:none}
+#sb h1 {font-size:25px; font-weight:650; letter-spacing:-1px; line-height:1.15}
+#sb #coreVersion {font:12px var(--mono); color:var(--muted); padding-top:5px}
+#sb #runState {display:flex; align-items:center; gap:7px; margin-left:10px; font-size:13px; font-weight:500}
+#sb #runState:not(.good,.bad) {color:var(--muted)}
+#sb #runState::before {content:""; width:7px; height:7px; background:currentColor; border-radius:50%}
+#sb .metrics {display:grid; grid-template-columns:23% 24% 35% 18%; padding:24px 0 16px}
+#sb .metrics > *, #sb #scopeToggle {
+  display:block; min-width:0; padding:0; border:none; text-align:left; background:transparent; color:var(--ink)
+}
+#sb .metrics span {display:block; font-size:13px; color:var(--muted); font-weight:400; margin-bottom:6px}
+#sb .metrics strong {font-weight:500; font-size:30px; line-height:36px; letter-spacing:-.8px}
+#sb .metrics #uptime {font-size:30px; line-height:36px; font-weight:500; letter-spacing:-.4px}
+#sb .metrics small {font-weight:400; font-size:13px; line-height:1.5; margin-left:6px; color:var(--soft)}
+#sb #uptime small {margin-left:4px}
+#sb #scopeToggle svg {vertical-align:middle; margin-left:8px; color:var(--muted)}
+#sb #scopeToggle:hover :is(span,svg) {color:var(--accent)}
+#sb #scopeToggle[aria-expanded="true"] svg {transform:rotate(180deg)}
+#sb #scopeState:not([hidden]) {
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(172px,1fr)); gap:2px 16px;
+  max-height:140px; overflow:auto; padding:12px 16px; margin-bottom:12px;
+  background:var(--field); color:var(--soft); font:13px/1.9 var(--mono)
+}
+#sb .details {display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:12px; color:var(--muted)}
+#sb #ipv6State.good {color:var(--soft)}
+#sb #errorRow, #sb #clientWarn {margin-top:14px; padding:10px 14px; font-size:13px}
+#sb #errorRow {color:var(--bad); background:#382526}
 #sb #errorRow b {margin-right:8px}
-#sb #clientWarn {background:#4c4234; color:var(--warn)}
-#sb #actionNote {color:#bdeaff; background:#2d4a59}
-#sb #sbTabs {display:flex; gap:29px; margin:10px 0 16px; border-bottom:1px solid var(--rule)}
+#sb #clientWarn {background:#392e24; color:var(--warn)}
+#sb #actionNote {font-size:13px; color:var(--soft); max-height:60px; overflow:auto}
+#sb .tabbar {border-bottom:1px solid var(--edge); margin-top:16px}
+#sb #sbTabs {display:flex; gap:30px; margin-bottom:-1px}
 #sb #sbTabs button {
-  background:none; border:none; border-bottom:2px solid transparent; border-radius:0; color:var(--muted);
-  font-weight:600; padding:12px 2px; font-size:14px; gap:7px
+  background:none; border:0; border-bottom:2px solid transparent; border-radius:0; color:var(--muted);
+  padding:14px 0; font-size:14px
 }
-#sb #sbTabs button:hover {color:white}
-#sb #sbTabs button[aria-selected="true"] {border-color:var(--accent); color:var(--accent)}
-#sb .panel {background:var(--panel); border:1px solid var(--rule); border-radius:7px; overflow:hidden}
-#sb .data {width:100%; table-layout:fixed; border-spacing:0; font-size:13px; color:var(--ink)}
+#sb #sbTabs button:hover {color:var(--ink)}
+#sb #sbTabs button[aria-selected="true"] {border-color:var(--accent); color:var(--ink); font-weight:600}
+#sb .sync {font-size:12px; color:var(--muted); gap:5px}
+#sb .sync button {padding:8px}
+#sb .sync svg {width:17px; height:17px}
+#sb [role="tabpanel"] {padding:8px 0 20px}
+
+#sb .data {width:100%; table-layout:fixed; border-spacing:0; color:var(--ink); font:inherit}
 #sb .data :is(thead,tbody) {line-height:1.5; background:none; text-align:left}
-#sb .data th {color:#c6d8e0; background:#384e59; font-size:12px; font-weight:500; padding:9px 16px}
-#sb .data td {padding:10px 16px; border-top:1px solid var(--rule)}
-#sb .data tbody tr:hover {background:#364d58}
-#sb #groupList th:first-child {width:29%}
-#sb #groupList th:nth-child(3) {width:15%}
-#sb #groupList th:last-child {width:98px}
-#sb #groupList :is(th,td):last-child {text-align:center}
-#sb #groupTable select {width:100%}
-#sb .group-name {font-weight:600}
-#sb .tag {display:inline-block; color:#a7dfff; background:#284f63; border-radius:4px; margin-left:9px; padding:1px 6px; font-size:11px; font-weight:400}
-#sb .tag.auto {color:#9debd5; background:#285450}
-#sb button.test-btn {font-size:12px; min-height:29px; padding:4px 8px; width:60px; color:var(--accent); background:transparent}
-#sb .empty {padding:28px 16px; text-align:center; color:var(--muted)}
-#sb .empty button {margin-top:14px}
-#sb .footnote {margin-top:10px; font-size:12px; color:var(--muted)}
-#sb .toolbar {margin-bottom:10px}
-#sb .search {position:relative}
-#sb .search svg {position:absolute; left:10px; top:9px; color:var(--muted)}
-#sb #clientSearch {padding-left:34px; width:230px}
-#sb #choiceCount, #sb #rmemState {font-size:12px; color:var(--muted)}
-#sb .device-list, #sb #groupList {max-height:325px; overflow:auto}
-#sb .data th {position:sticky; top:0; z-index:1}
-#sb #clientCount {margin:0}
-#sb #groupList[hidden] ~ .footnote span:first-child {visibility:hidden}
-#sb #clientTable label {display:flex; align-items:center; gap:8px; cursor:pointer; min-height:24px; font:12px ui-monospace,Consolas,monospace}
-#sb #clientTable td {padding-block:8px}
-#sb #clientTable td:has(:checked) {color:var(--accent)}
-#sb .manual {margin:14px 0; font-size:13px}
-#sb [role="tabpanel"] > h2 {margin:18px 0 9px}
-#sb :is(.option,.field) {padding:13px 16px}
-#sb .panel > :is(.field,.option):not(:first-child) {border-top:1px solid var(--rule)}
-#sb label.option {cursor:pointer; gap:25px}
-#sb .option select {flex:none; width:190px}
-#sb :is(.option,.field) small {display:block; margin-top:4px; color:var(--muted); font-size:12px; line-height:1.6}
-#sb #mixedDetails {display:grid; grid-template-columns:85px 1fr 1fr auto; align-items:end; gap:12px; padding:0 16px 15px; font-size:13px}
-#sb #mixedDetails input:not([type="checkbox"]) {width:100%; margin-top:4px}
-#sb #mixedDetails .line {min-height:34px}
-#sb #configFile {font-size:13px; color:#cddde6}
-#sb #configFile::file-selector-button {cursor:pointer; border-radius:4px; border:1px solid #5d7784; padding:7px 12px; margin-right:12px; background:var(--input); color:var(--ink)}
-#sb .field .line label {font-size:13px; width:80px}
-#sb :is(#uploadState,#updateNote,#apiNote) {margin-top:8px; font-size:13px}
-#sb pre {
-  background:#182831; color:#dae8ef; padding:12px 15px; border:1px solid var(--rule); border-radius:6px;
-  min-height:95px; max-height:268px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere;
-  font:12px/1.8 ui-monospace,Consolas,monospace
+#sb .data :is(th,td) {padding:10px 12px 10px 0; text-align:left; vertical-align:middle; font-weight:400}
+#sb .data thead th {
+  position:sticky; top:0; z-index:1; background:var(--paper); color:var(--muted);
+  font-size:12px; font-weight:400; padding-block:12px
 }
-#sb .controls {border-top:1px solid var(--rule); padding-top:15px; margin-top:17px; gap:10px}
-#sb .enable {cursor:pointer; font-size:13px}
-#sb .actions {gap:6px; margin-left:auto}
-#sb #sbPending {font-size:12px; color:var(--warn)}
-#sb button.apply {background:var(--accent); border-color:var(--accent); color:#153341; font-weight:600; padding:6px 16px}
-#sb button.apply:hover {background:#b3edff; border-color:#b3edff; color:#153341}
+#sb .data tbody :is(th,td) {border-top:1px solid var(--line)}
+#sb .data tbody tr:hover {background:#ffffff06}
+#sb .data :is(th,td):last-child {padding-right:0}
+#sb #groupList, #sb .device-list {max-height:420px; overflow:auto; scrollbar-width:thin; scrollbar-color:var(--edge) transparent}
+#sb #groupList thead th:first-child {width:23%}
+#sb #groupList thead th:nth-child(2) {width:10%}
+#sb #groupList thead th:nth-child(3) {padding-left:11px}
+#sb #groupList thead th:nth-child(4) {width:25%; text-align:right}
+#sb #groupList thead th:last-child {width:68px; text-align:right; padding-right:10px}
+#sb #groupList td:last-child {text-align:right}
+#sb .data .group-name {font-weight:500; height:57px}
+#sb .method {color:var(--muted); font-size:13px}
+#sb .data .node {padding-right:18px}
+#sb .auto-node {padding:6px 11px}
+#sb .data summary {
+  position:relative; padding-left:14px; list-style:none; cursor:pointer; overflow-wrap:anywhere
+}
+#sb .data summary::-webkit-details-marker {display:none}
+#sb .data summary::before {content:"▸"; position:absolute; left:0; top:0; color:var(--muted)}
+#sb .data details[open] summary::before {content:"▾"}
+#sb .data details:not([open]) summary {
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden
+}
+#sb .data summary:focus-visible {outline-offset:-1px}
+#sb .picker {position:relative}
+#sb .picker::after {
+  content:""; position:absolute; top:13px; right:14px; width:6px; height:6px;
+  border-right:1.5px solid var(--soft); border-bottom:1.5px solid var(--soft);
+  transform:rotate(45deg); pointer-events:none
+}
+#sb .picker select {
+  appearance:none; -webkit-appearance:none; width:100%; font-size:14px; padding-right:30px; border-color:transparent
+}
+#sb .picker select:enabled:hover {background:var(--hover); border-color:var(--edge)}
+#sb .data .delay {font:13px var(--mono); text-align:right; position:relative; white-space:nowrap}
+#sb .delay.measured::before, #sb .delay.measured::after {
+  content:""; position:absolute; top:calc(50% - 1px); left:16px; height:3px;
+  width:calc(100% - 104px); background:var(--line)
+}
+#sb .delay.measured::after {background:var(--accent); clip-path:inset(0 calc(100% - var(--length, 0%)) 0 0)}
+#sb button.test-btn {font-size:13px; min-height:32px; font-weight:400; color:var(--ink); border-color:var(--line)}
+#sb button.test-btn:enabled:hover {color:var(--accent); border-color:var(--edge)}
+#sb .empty {padding:56px 0; text-align:center; color:var(--soft)}
+#sb .empty h2 {color:var(--ink); margin-bottom:8px}
+#sb .empty button {margin-top:16px}
+#sb .footnote {margin-top:10px; font-size:12px; color:var(--muted)}
+#sb #groupList[hidden] ~ .footnote {display:none}
+
+#sb #flowPanel {padding:6px 0 14px; border-bottom:1px solid var(--edge)}
+#sb .flow-bar {color:var(--muted); font-size:12px; margin:2px 0 7px; flex-wrap:wrap}
+#sb .flow-bar .line {gap:8px}
+#sb #flowToggle {padding:4px 0; color:var(--ink); font-size:15px; font-weight:600; flex:none}
+#sb #flowControls {margin-left:auto}
+#sb #flowToggle svg {color:var(--muted)}
+#sb #flowToggle[aria-expanded="false"] svg {transform:rotate(-90deg)}
+#sb #flowControls, #sb #flowPages {gap:2px}
+#sb #flowControls button {width:32px; padding:4px}
+#sb #flowPause svg {width:15px; height:15px; stroke-width:2.6}
+#sb #flowPause[aria-pressed="false"] path + path, #sb #flowPause[aria-pressed="true"] path:first-child {display:none}
+#sb .flow-grid {display:grid; grid-template-columns:23% 17% 20% 20% 20%}
+#sb .flow-head {color:var(--muted); font-size:12px; margin-bottom:4px}
+#sb .flow-head span:nth-child(2) {grid-column:3; text-align:center}
+#sb .flow-head span:last-child {grid-column:5; padding-left:18px}
+#sb .flow-col {display:grid; grid-auto-rows:1fr; min-width:0; align-items:center}
+#sb button.flow-item {
+  width:100%; padding:3px 10px 3px 0; background:transparent; border:0; text-align:left; gap:11px;
+  justify-content:flex-start; min-height:44px; -webkit-tap-highlight-color:transparent
+}
+#sb .flow-label {min-width:0; line-height:1.45}
+#sb .flow-label > * {display:block; overflow:hidden; text-overflow:ellipsis}
+#sb .flow-label strong {font-size:14px; font-weight:500}
+#sb .flow-label small {font-size:12px; color:var(--muted); font-weight:400}
+#sb .flow-col:first-child small {font:11.5px/1.5 var(--mono)}
+#sb .flow-col:first-child .device-icon {color:var(--soft)}
+#sb .flow-col:nth-child(3) button {text-align:center; justify-content:center; color:var(--route); padding-inline:5px}
+#sb .flow-col:last-child button {padding:3px 0 3px 18px}
+#sb button.flow-item[aria-pressed="true"] {background:var(--field)}
+#sb .flow-col:first-child button[aria-pressed="true"] {box-shadow:-6px 0 var(--field)}
+#sb .flow-col:first-child button[aria-pressed="true"] .device-icon {color:var(--accent)}
+#sb [data-route="0"] {--route:var(--accent)}
+#sb [data-route="1"] {--route:#8dbdff}
+#sb [data-route="2"] {--route:#76d8b4}
+#sb [data-route="3"] {--route:#c3a5ff}
+#sb [data-route="4"] {--route:#f0cc74}
+#sb [data-route="5"] {--route:#ff9aae}
+#sb #flowMap svg:not(.device-icon) {width:100%; height:100%; min-width:0; stroke:none; pointer-events:none}
+#sb #flowMap g path {stroke:var(--route)}
+#sb .track {stroke-width:1.5; opacity:.56; vector-effect:non-scaling-stroke}
+#sb .pulse {
+  stroke-width:3.6; stroke-dasharray:3 200; animation:sb-flow 3.2s linear infinite;
+  filter:drop-shadow(0 0 2px var(--route))
+}
+#sb .paused .pulse {animation-play-state:paused}
+#sb #flowMap .dim {opacity:.4}
+#sb #flowMap g.dim {opacity:.2}
+#sb #flowInfo {margin-top:10px; font-size:12px; color:var(--soft); border-top:1px solid var(--line); padding-top:10px}
+#sb #flowInfo .line {padding:3px 0}
+#sb #flowInfo .line > span:last-child {white-space:nowrap; flex:none; color:var(--ink)}
+#sb .flow-steps {display:flex; flex-wrap:wrap; min-width:0}
+#sb .flow-steps > span {white-space:pre-wrap; max-width:100%}
+#sb .flow-choices {display:flex; align-items:center; flex-wrap:wrap; gap:4px 20px; margin-top:8px}
+#sb .flow-choices > span {color:var(--muted)}
+#sb .flow-choices button.plain {color:var(--accent); margin-left:auto; padding:4px 0}
+@keyframes sb-flow {
+  0% {stroke-dashoffset:8}
+  50%, 100% {stroke-dashoffset:-104}
+}
+@media (prefers-reduced-motion:reduce) {
+  #sb #flowPause, #sb .pulse {display:none; animation:none}
+}
+@media (max-width:620px) {
+  #sb .flow-choices {display:grid; grid-template-columns:auto 1fr auto; gap:0 12px}
+  #sb .flow-choices label {grid-column:2}
+  #sb .flow-choices button {grid-column:3; grid-row:1}
+  #sb .flow-grid {grid-template-columns:31% 12% 20% 13% 24%}
+  #sb .flow-bar, #sb .flow-bar .line {gap:4px}
+  #sb #flowControls button {width:28px}
+  #sb button.flow-item {padding-right:3px; gap:5px}
+  #sb .flow-col:first-child .device-icon {width:16px; height:16px}
+  #sb .flow-col:first-child small {font-size:10px}
+  #sb .flow-label strong {font-size:12px}
+  #sb .flow-label small {font-size:11px}
+  #sb .flow-col:last-child button, #sb .flow-head span:last-child {padding-left:8px}
+}
+@media (max-width:480px) {
+  #sb .flow-col:first-child button {position:relative; display:block}
+  #sb .flow-col:first-child .device-icon {position:absolute; left:0; top:5px}
+  #sb .flow-col:first-child strong {padding-left:20px; margin-bottom:3px}
+}
+@media (max-width:365px) {
+  #sb .flow-bar {font-size:11px}
+  #sb #flowToggle {gap:2px; font-size:14px}
+  #sb .flow-col:first-child button {display:flex; flex-direction:column; align-items:flex-start; gap:0; padding:0}
+  #sb .flow-col:first-child .device-icon {position:static; height:14px; width:14px}
+  #sb .flow-col:first-child .flow-label {max-width:100%}
+  #sb .flow-col:first-child strong {padding:0; margin:0}
+}
+
+#sb .toolbar {margin:12px 0 4px}
+#sb .search {position:relative}
+#sb .search svg {position:absolute; left:12px; top:10px; color:var(--muted)}
+#sb #clientSearch {width:238px; padding-left:36px}
+#sb :is(#clientCount,#choiceCount,#rmemState) {color:var(--muted); font-size:12px}
+#sb #clientCount {margin-left:-6px; font-family:var(--mono)}
+#sb #choiceCount {border-left:1px solid var(--edge); padding-left:12px}
+#sb .device-list {max-height:330px}
+#sb .address {display:flex; align-items:center; gap:10px; min-height:30px; cursor:pointer; font:13px var(--mono)}
+#sb .flow-choices .address {font-size:12px; gap:7px; min-height:34px}
+#sb .flow-choices .address::before, #sb #clientTable label::before {
+  content:attr(data-kind); width:24px; flex:none; font:11px var(--mono); color:var(--muted)
+}
+#sb #clientTable label::before {display:none}
+#sb .address input {order:-1}
+#sb #clientTable td {padding-block:6px}
+#sb .device-name {display:flex; align-items:center; gap:11px; font-weight:500}
+#sb svg.device-icon {width:21px; height:21px; color:var(--muted)}
+#sb #clientTable tr:has(:checked) .device-icon {color:var(--accent)}
+#sb .address:hover {color:var(--ink)}
+#sb .address:hover input {outline:1px solid var(--accent); outline-offset:2px}
+#sb .address:has(:checked) {color:var(--accent)}
+#sb .manual {margin:14px 0 6px; padding:16px 0; border-block:1px solid var(--line)}
+#sb :is(#sb-settings,#sb-config):not([hidden]) {display:grid; grid-template-columns:120px minmax(0,1fr)}
+#sb :is(#sb-settings,#sb-config) > h2 {padding:18px 8px 0 0}
+#sb :is(#sb-settings,#sb-config) > h2:not(:first-child), #sb h2:not(:first-child) + .panel {
+  border-top:1px solid var(--edge); margin-top:10px
+}
+#sb .panel > .option:not(:first-child) {border-top:1px solid var(--line)}
+#sb :is(.option,.field) {padding:18px 0; gap:20px}
+#sb .field + .field {padding-top:0}
+#sb label.option {cursor:pointer}
+#sb .option select {flex:none; width:188px}
+#sb :is(.option,.field) small {display:block; margin-top:4px; color:var(--muted); font-size:12px; line-height:1.7}
+#sb #mixedDetails {display:grid; grid-template-columns:78px 1fr 1fr auto; align-items:end; gap:14px; padding:0 0 16px; font-size:13px}
+#sb #mixedDetails label {min-width:0}
+#sb #mixedDetails input:not([type="checkbox"]) {width:100%; margin-top:6px}
+#sb #mixedDetails .line {min-height:36px; gap:8px}
+#sb #configState {margin-bottom:16px; font:13px/22px var(--mono); color:var(--soft)}
+#sb .file {position:relative; display:flex; align-items:center; gap:12px; cursor:pointer}
+#sb #configFile {position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer}
+#sb .file span:first-of-type {padding:6px 13px; background:var(--field); border:1px solid var(--edge); border-radius:5px; flex:none}
+#sb .file:hover span:first-of-type {background:var(--hover)}
+#sb .file:focus-within {outline:2px solid var(--accent); outline-offset:2px}
+#sb #fileName {color:var(--soft); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#sb #apiLink {font:13px var(--mono); text-overflow:ellipsis}
+#sb .field .line label {width:74px; font-size:13px}
+#sb .field button {min-width:84px}
+#sb .field small {margin-top:10px}
+#sb :is(#uploadState,#updateNote,#apiNote) {margin-top:8px; font-size:13px}
+#sb pre + h2 {margin-top:24px}
+#sb pre {
+  background:#111315; color:var(--soft); padding:16px; margin-top:12px; border-radius:4px;
+  min-height:100px; max-height:270px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere;
+  font:12px/1.85 var(--mono)
+}
+#sb .controls {
+  position:sticky; bottom:0; z-index:2; border-top:1px solid var(--edge);
+  padding:18px 0 22px; background:var(--paper)
+}
+#sb :is(button,select,input,pre,summary) {scroll-margin-bottom:90px}
+#sb .enable {flex:none; cursor:pointer; gap:10px; margin-right:auto; font-size:13px}
+#sb #sbPending {flex:none; font-size:12px; color:var(--warn)}
+#sb button.apply {flex:none; background:var(--accent); border-color:var(--accent); color:#201912; font-weight:600; padding:8px 22px}
+#sb button.apply:enabled:hover {background:#ffab79; color:#201912}
+
+/* 固件菜单和横幅需要 998 px。窄屏可展开原菜单，保留固件的布局与操作。 */
+#sbMenu {display:none}
+@media (max-width:997px) {
+  #sbPage {margin:0}
+  #sbPage:has(#sbMenu[aria-expanded="false"]) {background-color:#191b1e}
+  #sbMenu {
+    position:sticky; left:0; display:flex; align-items:center; gap:9px; width:100%;
+    padding:12px 18px; border:0; background:#21333e; color:#e0e8ed; cursor:pointer;
+    font:500 13px/1.5 system-ui,sans-serif
+  }
+  #sbMenu[aria-expanded="true"]::after {content:"收起"; margin-left:auto}
+  #sbMenu[aria-expanded="false"] ~ :is(#TopBanner,#footer),
+  #sbMenu[aria-expanded="false"] ~ .content > tbody > tr > td:not(#sbColumn),
+  #sbMenu[aria-expanded="false"] ~ .content #tabMenu {display:none}
+  #sbMenu[aria-expanded="false"] ~ .content {width:100%; table-layout:fixed; padding:0; background:#191b1e}
+  #sbMenu[aria-expanded="false"] ~ .content #sbColumn > div {margin-top:0 !important}
+  #sbMenu[aria-expanded="false"] ~ .content #sbWrap {width:100%; table-layout:fixed}
+  #sbMenu[aria-expanded="false"] ~ .content #FormTitle {
+    width:100% !important; margin:auto; height:auto !important
+  }
+}
+@media (max-width:740px) {
+  #sb {--gutter:18px}
+  #sb #sbTabs {gap:20px}
+  #sb .metrics {grid-template-columns:21% 22% 38% 19%}
+  #sb .metrics strong, #sb .metrics #uptime {font-size:25px}
+  #sb :is(#sb-settings,#sb-config):not([hidden]) {grid-template-columns:minmax(0,1fr)}
+  #sb :is(#sb-settings,#sb-config) > h2 {padding-top:16px}
+  #sb h2:not(:first-child) + .panel {border-top:none; margin:0}
+  #sb .delay.measured::before, #sb .delay.measured::after {left:6px; width:calc(100% - 86px)}
+  #sb #clientTable label {font-size:12px}
+}
+@media (max-width:620px) {
+  #sb {display:grid; grid-template-columns:minmax(0,1fr) auto}
+  #sb > *, #sb .identity, #sb #sbTabs {grid-column:1 / -1}
+  #sb .mast, #sb .tabbar {display:contents}
+  #sb .identity {grid-row:1; padding:20px 0 12px}
+  #sb .identity svg {width:23px; height:26px}
+  #sb h1 {font-size:23px}
+  #sb #runState {margin-left:auto}
+  #sb .mast .line {grid-area:2/1; gap:12px}
+  #sb .mast button {padding:5px 8px}
+  #sb .mast button.plain {padding:5px 0}
+  #sb .sync {grid-area:2/2; gap:2px}
+  #sb .overview {border-top:1px solid var(--line); margin-top:16px}
+  #sb .metrics {padding:16px 0}
+  #sb .metrics span {margin-bottom:2px}
+  #sb .metrics strong, #sb .metrics #uptime {font-size:23px; line-height:30px}
+  #sb .metrics small {font-size:12px}
+  #sb .details {gap:3px; line-height:1.7}
+  #sb #sbTabs {justify-content:space-between; gap:0; margin:12px 0 0; border-bottom:1px solid var(--edge)}
+  #sb #sbTabs button {margin-bottom:-1px; font-size:13px}
+  #sb .toolbar {align-items:stretch; gap:10px; margin:10px 0 12px}
+  #sb .search, #sb #clientSearch {width:100%}
+  #sb #groupList, #sb .device-list {max-height:none; overflow:visible}
+  #sb .data thead {position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden}
+  #sb .data tbody tr {display:grid; align-items:center; padding:10px 0; gap:8px 12px}
+  #sb .data tbody tr + tr {border-top:1px solid var(--line)}
+  #sb .data tbody tr :is(th,td) {padding:0; border:0; height:auto; min-width:0}
+  #sb #groupTable tr {grid-template-columns:minmax(0,1fr) 66px auto}
+  #sb #groupTable .group-name {grid-column:1 / 3; height:auto}
+  #sb #groupTable .method {text-align:right; font-size:12px}
+  #sb #groupTable .node, #sb #clientTable td {padding:0}
+  #sb .data .delay {text-align:right; padding-bottom:7px}
+  #sb .delay.measured::before, #sb .delay.measured::after {top:auto; bottom:0; left:0; width:100%; height:2px}
+  #sb .auto-node {padding-left:0}
+  #sb button.test-btn {min-height:36px}
+  #sb #clientTable tr {grid-template-columns:minmax(0,1fr) minmax(194px,54%); gap:0 10px; padding:6px 0}
+  #sb #clientTable td:first-child {grid-row:1 / 3}
+  #sb #clientTable label {min-height:34px; gap:8px}
+  #sb #clientTable label::before {display:block}
+  #sb .device-name {gap:8px}
+  #sb .manual {display:block; margin-top:8px; font-size:13px}
+  #sb #singbox_extra {width:100%; margin-top:8px}
+  #sb .option, #sb .field {gap:14px; padding:14px 0}
+  #sb .option:has(select) {flex-direction:column; align-items:stretch; gap:10px}
+  #sb .option select {width:100%}
+  #sb #mixedDetails {grid-template-columns:1fr 1fr}
+  #sb .field .line {gap:10px; flex-wrap:wrap}
+  #sb .field .line label:not(.file) {width:100%}
+  #sb .field button {min-width:60px}
+  #sb #envState {min-width:100%}
+  #sb .controls {flex-wrap:wrap; gap:8px; padding:12px 0}
+  #sb #actionNote {width:100%; order:-1}
+  #sb button.apply {padding:9px 14px}
+}
+@media (max-width:480px) {
+  #sb .metrics {grid-template-columns:20% 22% 40% 18%}
+  #sb .metrics span {font-size:12px}
+  #sb .metrics strong, #sb .metrics #uptime {font-size:clamp(18px,5vw,23px)}
+  #sb .metrics small, #sb #uptime small {margin-left:2px; font-size:11px}
+  #sb #scopeToggle svg {margin-left:4px}
+  #sb .details {font-size:11px}
+}
+@media (max-width:360px) {
+  #sb {--gutter:12px}
+  #sb .device-name {align-items:flex-start; flex-direction:column; gap:3px; font-size:12px}
+  #sb #coreVersion {display:none}
+  #sb .sync {font-size:11px}
+  #sb #sbTabs button {font-size:12px}
+  #sb .metrics {grid-template-columns:60% 40%; row-gap:12px}
+  #sb #uptime strong {font-size:20px}
+  #sb .mast .line {gap:6px}
+  #sb .mast button {font-size:12px}
+}
 </style>
 </head>
-<body onload="initial();" class="bg">
+<body onload="initial();" class="bg" id="sbPage">
+<button id="sbMenu" type="button" aria-expanded="false" aria-controls="TopBanner mainMenu subMenu tabMenu"
+        onclick="this.setAttribute('aria-expanded', this.getAttribute('aria-expanded') !== 'true');">
+  <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 4h16M1 9h16M1 14h16"/></svg>
+  路由器菜单
+</button>
 <div id="TopBanner"></div>
 <div id="Loading" class="popup_bg"></div>
 <table class="content" align="center" cellpadding="0" cellspacing="0">
 <tr>
 <td width="17">&nbsp;</td>
 <td valign="top" width="202"><div id="mainMenu"></div><div id="subMenu"></div></td>
-<td valign="top">
+<td valign="top" id="sbColumn">
 <div id="tabMenu" class="submenuBlock"></div>
-<table width="98%" border="0" align="left" cellpadding="0" cellspacing="0"><tr><td valign="top">
-<table width="760px" border="0" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTitle" id="FormTitle"><tbody><tr bgcolor="#4D595D"><td valign="top">
-<div>&nbsp;</div>
-<div class="formfonttitle">sing-box</div>
-<div style="margin:10px 0 10px 5px;" class="splitLine"></div>
-
+<table width="98%" border="0" align="left" cellpadding="0" cellspacing="0" id="sbWrap"><tr><td valign="top">
+<table width="760" cellspacing="0" cellpadding="0" class="FormTitle" id="FormTitle"><tbody><tr><td valign="top">
 <main id="sb" lang="zh-CN" oninput="sbMarkPending(event.target);">
-  <section class="overview" aria-label="运行状态">
-    <div class="health">
-      <svg class="routes" viewBox="0 0 246 88" aria-hidden="true">
-        <defs>
-          <pattern id="sbDots" width="12" height="12" patternUnits="userSpaceOnUse">
-            <circle cx="2" cy="2" r="1" fill="currentColor" stroke="none" opacity=".22"/>
-          </pattern>
-          <linearGradient id="sbTrace"><stop stop-color="#75daff" stop-opacity="0"/><stop offset=".54" stop-color="#75daff"/><stop offset="1" stop-color="#63ecd0"/></linearGradient>
-        </defs>
-        <path d="M0 0h246v88H0z" fill="url(#sbDots)" stroke="none"/>
-        <g stroke="url(#sbTrace)">
-          <path d="M0 15h62c29 0 25 29 55 29h12m21 0h13c22 0 20-29 45-29h21M0 44h118m42 0h53M0 73h49c36 0 29-29 62-29m51 0c23 0 21 29 46 29h21"/>
-        </g>
-        <g fill="#183544"><circle cx="62" cy="15" r="3"/><circle cx="36" cy="44" r="3"/><circle cx="49" cy="73" r="3"/></g>
-        <circle cx="137" cy="44" r="26" stroke-opacity=".2"/>
-        <circle cx="137" cy="44" r="19" fill="#1d4351"/>
-        <path d="M129 44h16m-6-6 6 6-6 6" stroke-width="2"/>
-        <g stroke="#61dfc0" fill="#244b50"><circle cx="229" cy="15" r="4"/><circle cx="213" cy="44" r="4"/><circle cx="229" cy="73" r="4"/></g>
+  <header class="mast">
+    <div class="identity">
+      <svg viewBox="0 0 32 36" aria-hidden="true">
+        <path d="m16 0 15.6 9-5.2 3L16 6l-5.2 3 20.8 12v6L16 36 .4 27l5.2-3L16 30l5.2-3L.4 15V9z"/>
       </svg>
-      <div class="line wrap">
-        <h2 id="runState" role="status">读取中…</h2>
-        <span id="coreVersion"></span>
-        <span class="ipv6">IPv6 <span id="ipv6State">—</span></span>
-      </div>
-      <p id="modeState">—</p>
+      <h1>sing-box</h1>
+      <span id="coreVersion"></span>
+      <span id="runState" role="status">读取中…</span>
     </div>
-    <div class="metrics">
-      <div>
-        <span class="line"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>当前连接</span>
-        <strong id="connections">—</strong>
-      </div>
-      <div>
-        <span class="line"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3M9 9h6v6H9z"/></svg>内存占用</span>
-        <strong id="memory">—</strong> <small id="memoryUnit" hidden>MiB</small>
-      </div>
-      <div>
-        <span class="line"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>运行时间</span>
-        <strong id="uptime">—</strong>
-      </div>
-      <button type="button" id="scopeToggle" aria-controls="scopeState" aria-expanded="false" onclick="sbToggleScope();">
-        <span class="line"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/></svg>接管范围</span>
-        <strong id="scopeCount">—</strong> <small>项</small>
-        <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    <div class="line">
+      <button type="button" class="plain" onclick="restartSingbox();">重启服务</button>
+      <button type="button" id="openPanelBtn" onclick="openPanel();" disabled>
+        <span id="panelLabel">打开面板</span>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12l8-8M4.5 4H12v7.5"/></svg>
       </button>
     </div>
-    <div id="scopeState" hidden></div>
+  </header>
+
+  <section class="overview" aria-label="运行状态">
+    <div class="metrics">
+      <div><span>当前连接</span><strong id="connections">—</strong></div>
+      <div><span>内存占用</span><strong id="memory">—</strong><small id="memoryUnit" hidden>MiB</small></div>
+      <div><span>运行时间</span><div id="uptime">—</div></div>
+      <button type="button" id="scopeToggle" aria-controls="scopeState" aria-expanded="false" onclick="sbToggleScope();">
+        <span>接管范围</span><strong id="scopeCount">—</strong><small>项</small>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
+      </button>
+    </div>
+    <div id="scopeState" tabindex="0" hidden></div>
+    <div class="details">
+      <span id="modeState">—</span>
+      <span>IPv6 <span id="ipv6State">—</span></span>
+    </div>
   </section>
   <div id="errorRow" role="alert" style="display:none"><b>错误</b> <span id="errorState"></span></div>
 
-  <nav id="sbTabs" role="tablist" aria-label="插件功能" onkeydown="sbTabKey(event);">
-    <button type="button" role="tab" id="sb-tab-groups" aria-selected="true" aria-controls="sb-groups" onclick="sbShowTab(this);">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h4c6 0 2 12 8 12M6 18h3c6 0 3-12 9-12M15 3l3 3-3 3m0 6 3 3-3 3"/></svg>策略组
-    </button>
-    <button type="button" role="tab" id="sb-tab-devices" aria-selected="false" aria-controls="sb-devices" tabindex="-1" onclick="sbShowTab(this);">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h15a1 1 0 0 1 1 1v2M9 16v4m-3 0h6"/><rect x="15" y="10" width="7" height="11" rx="1.5"/></svg>接管设备
-    </button>
-    <button type="button" role="tab" id="sb-tab-settings" aria-selected="false" aria-controls="sb-settings" tabindex="-1" onclick="sbShowTab(this);">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>运行设置
-    </button>
-    <button type="button" role="tab" id="sb-tab-config" aria-selected="false" aria-controls="sb-config" tabindex="-1" onclick="sbShowTab(this);">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4"/></svg>配置管理
-    </button>
-    <button type="button" role="tab" id="sb-tab-logs" aria-selected="false" aria-controls="sb-logs" tabindex="-1" onclick="sbShowTab(this);">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>日志
-    </button>
-  </nav>
+  <div class="tabbar">
+    <nav id="sbTabs" role="tablist" aria-label="插件功能" onkeydown="sbTabKey(event);">
+      <button type="button" role="tab" id="sb-tab-groups" aria-selected="true" aria-controls="sb-groups" onclick="sbShowTab(this);">策略组</button>
+      <button type="button" role="tab" id="sb-tab-devices" aria-selected="false" aria-controls="sb-devices" tabindex="-1" onclick="sbShowTab(this);">接管设备</button>
+      <button type="button" role="tab" id="sb-tab-settings" aria-selected="false" aria-controls="sb-settings" tabindex="-1" onclick="sbShowTab(this);">运行设置</button>
+      <button type="button" role="tab" id="sb-tab-config" aria-selected="false" aria-controls="sb-config" tabindex="-1" onclick="sbShowTab(this);">配置管理</button>
+      <button type="button" role="tab" id="sb-tab-logs" aria-selected="false" aria-controls="sb-logs" tabindex="-1" onclick="sbShowTab(this);">日志</button>
+    </nav>
+    <div class="sync">
+      <time id="sampleTime"></time>
+      <button type="button" class="plain" aria-label="刷新" title="刷新状态、设备、策略组和日志" onclick="refreshAll();">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M17 3v5h-5M3 17v-5h5M3.5 7a7 7 0 0 1 13-1l.5 2M3 12l.5 2a7 7 0 0 0 13-1"/></svg>
+      </button>
+    </div>
+  </div>
 
   <section id="sb-groups" role="tabpanel" aria-labelledby="sb-tab-groups">
-    <div class="panel" id="groupList" hidden>
+    <div id="flowPanel" hidden>
+      <div class="line between flow-bar">
+        <div class="line">
+          <button type="button" id="flowToggle" class="plain" aria-expanded="true" aria-controls="flowBody" onclick="sbFlows.toggle();">
+            连接流向<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <span id="flowCount" title="本页连接数和最近一次采样的总数。光点表示方向，速度不代表网速。"></span>
+        </div>
+        <div class="line" id="flowControls">
+          <div class="line" id="flowPages" hidden>
+            <button type="button" class="plain" id="flowPrev" aria-label="上一页流向" onclick="sbFlows.step(-1);"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg></button>
+            <span id="flowPage"></span>
+            <button type="button" class="plain" id="flowNext" aria-label="下一页流向" onclick="sbFlows.step(1);"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6 6 6-6 6"/></svg></button>
+          </div>
+          <button type="button" class="plain" id="flowPause" title="暂停流向动画" aria-label="暂停流向动画" aria-pressed="false" onclick="sbFlows.pause();">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14m8-14v14"/><path d="M6 4v16l13-8z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="flowBody">
+        <div class="flow-grid flow-head"><span>来源设备</span><span>命中规则</span><span>出站节点</span></div>
+        <div id="flowMap" class="flow-grid" role="group" aria-label="最近一次采样的连接流向。选择设备、规则或节点查看路径。"></div>
+        <div id="flowInfo" aria-live="polite" hidden></div>
+      </div>
+    </div>
+
+    <div id="groupList" hidden>
       <table class="data" aria-label="策略组">
-        <thead><tr><th>策略组</th><th>当前节点</th><th>延迟</th><th>操作</th></tr></thead>
+        <thead><tr><th>策略组</th><th>类型</th><th>当前节点</th><th>延迟</th><th>操作</th></tr></thead>
         <tbody id="groupTable"></tbody>
       </table>
     </div>
-    <div class="panel empty" id="groupEmpty">
-      <p id="groupMessage">正在读取策略组…</p>
-      <button type="button" onclick="sbShowTab(el('sb-tab-config'));">查看配置</button>
+    <div class="empty" id="groupEmpty">
+      <h2 id="groupMessage">正在读取策略组…</h2>
+      <p id="groupHint" hidden></p>
+      <button type="button" id="groupConfig" hidden onclick="sbShowTab(el('sb-tab-config'));">查看配置</button>
+      <button type="button" id="groupRetry" hidden onclick="refreshProxies();">重试</button>
     </div>
-    <div class="line between wrap footnote"><span>选择节点后自动提交，无需应用设置。</span><span id="sampleTime"></span></div>
+    <p class="footnote">切换节点时自动提交，无需点击「应用设置」。</p>
   </section>
 
   <section id="sb-devices" role="tabpanel" aria-labelledby="sb-tab-devices" hidden>
     <div class="line between wrap toolbar">
-      <div class="line"><h2>局域网设备</h2><span id="clientCount" class="tag"></span><span id="choiceCount"></span></div>
+      <div class="line"><h2>局域网设备</h2><span id="clientCount"></span><span id="choiceCount"></span></div>
       <label class="search">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6"/></svg>
         <input id="clientSearch" type="search" aria-label="搜索设备" placeholder="搜索名称、IP 或 MAC" oninput="sbFilterClients();" />
       </label>
     </div>
-    <div class="panel device-list">
+    <div class="device-list">
       <table class="data" aria-label="接管设备">
         <thead><tr><th>设备名称</th><th>IP 地址</th><th>MAC 地址</th></tr></thead>
         <tbody id="clientTable"></tbody>
@@ -1110,7 +1708,7 @@ function uploadConfig() {
         <input id="singbox_ipv6" type="checkbox" role="switch" onchange="updateClientWarning();updateOverrideControls();" />
       </label>
       <label class="option">
-        <span>代理路由器<small>接管路由器本机发出的流量。</small></span>
+        <span>代理路由器<small>接管路由器自身发出的流量。</small></span>
         <input id="singbox_self" type="checkbox" role="switch" />
       </label>
     </div>
@@ -1149,7 +1747,7 @@ function uploadConfig() {
     <h2>网络与排障</h2>
     <div class="panel">
       <label class="option">
-        <span>局域网代理<small>在局域网 IP 上提供 HTTP 和 SOCKS5 代理。用户名和密码都留空时，设备可免认证使用。<br>关闭局域网代理并应用设置后，插件会清除认证信息。端口恢复为 7890。</small></span>
+        <span>局域网代理<small>在局域网提供 HTTP 和 SOCKS5 代理。用户名和密码都留空时免认证。<br>关闭后应用设置会清除认证信息，并将端口恢复为 7890。</small></span>
         <input id="ovr_mixed_enable" type="checkbox" role="switch" disabled onchange="markMixedDirty();updateOverrideControls();" />
       </label>
       <div id="mixedDetails" style="display:none">
@@ -1159,7 +1757,7 @@ function uploadConfig() {
         <label class="line"><input id="ovr_mixed_clear_auth" type="checkbox" disabled onchange="markMixedDirty();updateOverrideControls();" />清除认证</label>
       </div>
       <label class="option">
-        <span>UDP 默认接收缓冲区 <span id="rmemState"></span><small>此值影响路由器新建的 UDP 套接字。修改后会重启运行中的 sing-box。选择「系统默认」可恢复原值。</small></span>
+        <span>UDP 默认接收缓冲区 <span id="rmemState"></span><small>设置影响新建的 UDP 套接字。选择「系统默认」可恢复原值。<br>修改后，插件会重启运行中的 sing-box。</small></span>
         <select id="singbox_rmem">
           <option value="system">系统默认</option>
           <option value="512k">512 KiB</option>
@@ -1183,15 +1781,17 @@ function uploadConfig() {
   <section id="sb-config" role="tabpanel" aria-labelledby="sb-tab-config" hidden>
     <h2>配置文件</h2>
     <div class="panel">
-      <div class="option">
-        <span>当前配置<small id="configState">—</small></span>
-      </div>
       <div class="field">
+        <p id="configState">—</p>
         <div class="line">
-          <input id="configFile" class="grow" aria-label="选择 JSON 配置文件" type="file" accept=".json,application/json" />
+          <label class="file grow">
+            <input id="configFile" aria-label="选择 JSON 配置文件" type="file" accept=".json,application/json"
+                   onchange="text('fileName', this.files.length ? this.files[0].name : '未选择文件');" />
+            <span>选择文件</span><span id="fileName">未选择文件</span>
+          </label>
           <button id="uploadBtn" type="button" onclick="uploadConfig();">上传配置</button>
         </div>
-        <small>此处只上传 JSON 配置。若使用本地规则集，请先用 push.sh 推送配置和规则集。</small>
+        <small>这里只能上传 JSON 文件。使用本地规则集时，请先用 <code>push.sh</code> 推送配置和规则集。</small>
         <div id="uploadState" role="status"></div>
       </div>
     </div>
@@ -1210,7 +1810,7 @@ function uploadConfig() {
           <input id="apiSecret" type="password" maxlength="64" class="grow" placeholder="输入新密钥，8 至 64 位" autocomplete="new-password" />
           <button type="button" onclick="saveSecret();">保存</button>
         </div>
-        <small>页面不显示当前密钥。请在面板中手动输入密钥。插件启用时，保存会重启 sing-box。</small>
+        <small>页面不显示当前密钥。请在面板中手动输入密钥。代理启用时，保存会重启 sing-box。</small>
         <div id="apiNote" role="status"></div>
       </div>
     </div>
@@ -1233,26 +1833,13 @@ function uploadConfig() {
     <h2>运行日志</h2>
     <pre id="log" tabindex="0" aria-label="运行日志">正在读取运行日志…</pre>
   </section>
-  <div class="line controls">
+
+  <div class="controls">
     <label class="line enable"><input id="singbox_enable" type="checkbox" role="switch" />启用代理</label>
-    <button type="button" class="plain" onclick="restartSingbox();">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10M6 5.5a9 9 0 1 0 12 0"/></svg>重启服务
-    </button>
-    <span class="grow" id="sbPending" role="status" hidden>修改待应用</span>
-    <div class="line actions">
-      <button type="button" class="plain" aria-label="刷新" title="刷新状态、设备、策略组和日志" onclick="refreshAll();">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M4 20v-6h6M4.5 9a8 8 0 0 1 15.3 1M19.5 15a8 8 0 0 1-15.3-1"/></svg><span>刷新</span>
-      </button>
-      <button type="button" id="openPanelBtn" onclick="openPanel();" disabled>
-        <span id="panelLabel">打开面板</span>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4h7v7M20 4 10 14M9 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4"/></svg>
-      </button>
-    </div>
-    <button type="button" class="apply" onclick="applySettings();">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>应用设置
-    </button>
+    <span id="actionNote" role="status"></span>
+    <span id="sbPending" role="status" hidden>修改待应用</span>
+    <button type="button" class="apply" onclick="applySettings();">应用设置</button>
   </div>
-  <div id="actionNote" role="status"></div>
 </main>
 </td></tr></tbody></table>
 </td></tr></table>

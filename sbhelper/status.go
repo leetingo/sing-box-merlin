@@ -19,21 +19,7 @@ type StatusInput struct {
 
 const timeLayout = "2006-01-02 15:04:05"
 
-// sampleStatus 写出页面轮询的 status.json、proxies.json 和 clients.json。
 func sampleStatus(env Env, in StatusInput) error {
-	rss, uptime, conns := 0, 0, 0
-	var proxies M
-	if in.PID != "" {
-		rss, uptime = procStats(env, in.PID)
-		var c struct{ Connections []any }
-		if data, err := env.callAPI(in.APIHost, "GET", "/connections", nil, 3*time.Second); err == nil && decodeJSON(data, &c) == nil {
-			conns = len(c.Connections)
-		}
-		if data, err := env.callAPI(in.APIHost, "GET", "/proxies", nil, 5*time.Second); err == nil {
-			decodeJSON(data, &proxies)
-		}
-	}
-
 	cfgInfo := M{"sha256": "", "mtime": "", "size": 0}
 	var cfg M
 	if data, err := os.ReadFile(env.path("config.json")); err == nil {
@@ -44,6 +30,20 @@ func sampleStatus(env Env, in StatusInput) error {
 			cfgInfo["mtime"] = st.ModTime().Format(timeLayout)
 		}
 		decodeJSON(data, &cfg)
+	}
+
+	clients := lanClients(env, in.LanIf)
+	rss, uptime, conns := 0, 0, 0
+	var proxies M
+	var flows []connectionFlow
+	if in.PID != "" {
+		rss, uptime = procStats(env, in.PID)
+		if data, err := env.callAPI(in.APIHost, "GET", "/connections", nil, 3*time.Second); err == nil {
+			conns, flows = connectionSnapshot(data, cfg, clients, in)
+		}
+		if data, err := env.callAPI(in.APIHost, "GET", "/proxies", nil, 5*time.Second); err == nil {
+			decodeJSON(data, &proxies)
+		}
 	}
 
 	rmem := env.setting("singbox_rmem")
@@ -75,6 +75,7 @@ func sampleStatus(env Env, in StatusInput) error {
 		"rss_kb":          rss,
 		"uptime_s":        uptime,
 		"connections":     conns,
+		"flows":           flows,
 		"config":          cfgInfo,
 		"singbox_version": singboxVersion(env),
 		"singbox_latest":  in.Latest,
@@ -90,7 +91,7 @@ func sampleStatus(env Env, in StatusInput) error {
 	for name, v := range map[string]any{
 		"status.json":  status,
 		"proxies.json": proxyGroups(proxies, cfg),
-		"clients.json": lanClients(env, in.LanIf),
+		"clients.json": clients,
 	} {
 		if err := writeFileAtomic(filepath.Join(env.WebDir, name), encodeJSON(v), 0o644); err != nil {
 			return err
