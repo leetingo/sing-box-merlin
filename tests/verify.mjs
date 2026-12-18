@@ -1426,6 +1426,7 @@ function loadWebUiContext(initialSettings = {}) {
         }
       },
       appendChild(n) { this.append(n); return n; },
+      remove() { this.parentElement?.removeChild(this); },
       removeChild(n) {
         const i = this.childNodes.indexOf(n);
         assert.notEqual(i, -1);
@@ -1453,6 +1454,9 @@ function loadWebUiContext(initialSettings = {}) {
         if (name.startsWith("data-")) return this.dataset[name.slice(5)] ?? null;
         return attrs.get(name) ?? null;
       },
+      removeAttribute(name) { attrs.delete(name); },
+      get content() { return attrs.get("content") ?? ""; },
+      set content(value) { this.setAttribute("content", value); },
       setAttribute(name, value) {
         attrs.set(name, String(value));
         if (name.startsWith("data-")) this.dataset[name.slice(5)] = String(value);
@@ -1506,6 +1510,7 @@ function loadWebUiContext(initialSettings = {}) {
   let clientsPayload;
   let manualPolls = false;
   const pendingPolls = [];
+  const merlinRefresh = () => assert.fail("sing-box called the firmware status callback");
   const sandbox = {
     btoa: globalThis.btoa,
     atob: globalThis.atob,
@@ -1533,6 +1538,7 @@ function loadWebUiContext(initialSettings = {}) {
     alert: (msg) => alerts.push(msg),
     showLoading() {},
     show_menu() {},
+    refreshStatus: merlinRefresh,
     $: {
       ajax: () => ({ always() {} }),
       get: () => ({ done() { return { fail() {} }; } }),
@@ -1553,6 +1559,7 @@ function loadWebUiContext(initialSettings = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext(jsSource, sandbox, { filename: "singbox.asp" });
+  assert.equal(sandbox.refreshStatus, merlinRefresh, "sing-box replaced the firmware status callback");
 
   return {
     sandbox,
@@ -1583,6 +1590,111 @@ function loadWebUiContext(initialSettings = {}) {
     },
   };
 }
+
+test("singbox.asp leaves the Merlin frame visible without an expanded panel", () => {
+  const asp = fs.readFileSync(path.join(REPO_ROOT, "singbox/web/singbox.asp"), "utf8");
+  const css = asp.match(/<style[^>]*>([\s\S]*?)<\/style>/)[1];
+  assert.doesNotMatch(asp, /<meta\b[^>]*name=["']viewport["']/i);
+  assert.doesNotMatch(css, /#(?:TopBanner|mainMenu|subMenu|tabMenu|FormTitle|footer)\b|\.content\b/);
+  assert.match(asp, /<table\b[^>]*width="760px"[^>]*id="FormTitle"[^>]*table-layout:fixed/);
+  assert.match(asp, /class="formfonttitle">sing-box<\/div>\s*<div [^>]*class="splitLine"><\/div>\s*<main id="sb"/);
+  for (const supportsDialog of [false, true]) {
+    const { sandbox, elements } = loadWebUiContext();
+    let menus = 0;
+    sandbox.show_menu = () => { menus++; };
+    if (supportsDialog) elements.get("sbWindow").showModal = () => {};
+    sandbox.window.CSS = { supports: () => false };
+    sandbox.initial();
+    assert.equal(menus, 1);
+    assert.equal(elements.get("sbExpand").hidden, true);
+  }
+});
+
+test("singbox.asp restores the Merlin viewport and draft on collapse, cancel and apply", () => {
+  for (const content of [undefined, null, "width=1024, initial-scale=0.4"]) {
+    const { sandbox, elements, getFocused, getSubmitted } = loadWebUiContext();
+    const { document, window } = sandbox;
+    const host = document.createElement("td");
+    const panel = elements.get("sb");
+    const dialog = elements.get("sbWindow");
+    const button = elements.get("sbExpand");
+    const extra = elements.get("singbox_extra");
+    host.appendChild(panel);
+    panel.append(button, extra);
+    dialog.showModal = () => {
+      dialog.open = true;
+      window.scrollX = window.scrollY = 0;
+    };
+    dialog.close = () => { dialog.open = false; };
+    const head = document.createElement("head");
+    document.head = head;
+    const original = content === undefined ? null : head.appendChild(document.createElement("meta"));
+    if (original && content !== null) original.content = content;
+    document.querySelector = selector => {
+      assert.equal(selector, 'meta[name="viewport"]');
+      return head.firstChild;
+    };
+    window.innerWidth = 1024;
+    window.visualViewport = { width: 1000 };
+    window.scrollTo = (x, y) => { window.scrollX = x; window.scrollY = y; };
+    window.scrollTo(278, 145);
+    window.CSS = { supports: () => true };
+    const frames = [];
+    window.requestAnimationFrame = fn => frames.push(fn);
+    sandbox.initial();
+    assert.equal(button.hidden, false);
+    assert.equal(head.firstChild, original);
+    const checkClosed = (scale) => {
+      assert.equal(dialog.open, false);
+      assert.equal(host.firstChild, panel);
+      assert.equal(button.getAttribute("aria-expanded"), "false");
+      assert.equal(getFocused(), "sbExpand");
+      assert.deepEqual([window.scrollX, window.scrollY], [278, 145]);
+      assert.equal(head.firstChild.content, "width=1024, initial-scale=" + scale);
+      frames.shift()();
+      window.innerWidth = 1024;
+      assert.equal(head.firstChild, original);
+      assert.equal(original?.getAttribute("content"), content);
+    };
+    button.onclick();
+    assert.equal(dialog.firstChild, panel);
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+    assert.equal(head.children.length, 1);
+    assert.equal(head.firstChild.content, "width=device-width, initial-scale=1");
+    window.innerWidth = 400;
+    extra.value = "192.0.2.10";
+    sandbox.sbMarkPending(extra);
+    button.onclick();
+    checkClosed(0.4);
+    assert.equal(extra.value, "192.0.2.10");
+    assert.equal(elements.get("sbPending").hidden, false);
+    button.onclick();
+    window.innerWidth = 840;
+    let canceled = false;
+    dialog.oncancel({ preventDefault() { canceled = true; } });
+    assert.ok(canceled);
+    checkClosed(0.84);
+    button.onclick();
+    window.innerWidth = 400;
+    dialog.onclick({ target: panel });
+    assert.equal(dialog.open, true);
+    dialog.onclick({ target: dialog });
+    button.onclick();
+    frames.shift()();
+    assert.equal(head.firstChild.content, "width=device-width, initial-scale=1");
+    extra.value = "invalid";
+    sandbox.applySettings();
+    assert.equal(getSubmitted(), 0);
+    assert.equal(dialog.open, true);
+    assert.equal(getFocused(), "singbox_extra");
+    extra.value = "192.0.2.20";
+    sandbox.showLoading = () => assert.equal(host.firstChild, panel);
+    sandbox.applySettings();
+    checkClosed(0.4);
+    assert.equal(getSubmitted(), 1);
+    assert.equal(JSON.parse(elements.get("amng_custom").value).singbox_clients, extra.value);
+  }
+});
 
 test("singbox.asp switches tabs by keyboard and opens the tab with invalid settings", () => {
   const { sandbox, elements, getFocused, getSubmitted } = loadWebUiContext();
@@ -1887,7 +1999,7 @@ test("singbox.asp keeps filtered addresses and distinguishes saved scope from dr
     running: true, firewall: true, connections: 0, rss_kb: 32768, uptime_s: 90060,
   };
   ui.setStatusPayload(status);
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   assert.equal(elements.get("runState").textContent, "运行中");
   assert.equal(String(elements.get("scopeCount").textContent), "3");
   assert.equal(elements.get("scopeState").hidden, true);
@@ -1899,17 +2011,17 @@ test("singbox.asp keeps filtered addresses and distinguishes saved scope from dr
   assert.equal(String(elements.get("memory").textContent), "32");
   assert.equal(elements.get("uptime").textContent, "1天 1时 1分");
   ui.setStatusPayload({ ...status, flows: null });
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   assert.equal(elements.get("connections").textContent, "—");
   for (const [seconds, expected] of [
     [0, "<1分"], [59, "<1分"], [60, "1分"], [3600, "1时 0分"], [86400, "1天 0分"],
   ]) {
     ui.setStatusPayload({ ...status, uptime_s: seconds });
-    sandbox.refreshStatus();
+    sandbox.sbRefreshStatus();
     assert.equal(elements.get("uptime").textContent, expected);
   }
   ui.setStatusPayload({ ...status, running: false });
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   assert.equal(elements.get("memoryUnit").hidden, true);
   assert.equal(elements.get("connections").textContent, "—");
   assert.equal(elements.get("uptime").textContent, "—");
@@ -1930,7 +2042,7 @@ test("singbox.asp saves buffer sizes and mainland bypass independently of kernel
       bypass.checked = enabled;
       assert.ok(rmem.selectedIndex >= 0, `buffer option ${mode} missing from page`);
       ui.setStatusPayload({ config: {}, rmem: "system", rmem_bytes: 4194304 });
-      ui.sandbox.refreshStatus();
+      ui.sandbox.sbRefreshStatus();
       assert.match(current.textContent, /4 MiB/);
       ui.sandbox.applySettings();
       const posted = JSON.parse(ui.elements.get("amng_custom").value);
@@ -1944,13 +2056,13 @@ test("singbox.asp saves buffer sizes and mainland bypass independently of kernel
     }
   }
   ui.setStatusPayload({ config: {}, rmem_bytes: 524288 });
-  ui.sandbox.refreshStatus();
+  ui.sandbox.sbRefreshStatus();
   assert.match(current.textContent, /512 KiB/);
   ui.setStatusPayload({ config: {}, rmem_bytes: 200000 });
-  ui.sandbox.refreshStatus();
+  ui.sandbox.sbRefreshStatus();
   assert.match(current.textContent, /200000 B/);
   ui.setStatusPayload({ config: {} });
-  ui.sandbox.refreshStatus();
+  ui.sandbox.sbRefreshStatus();
   assert.equal(current.textContent, "");
   const unknown = loadWebUiContext({ singbox_rmem: "unknown" });
   unknown.sandbox.initial();
@@ -2062,16 +2174,16 @@ test("singbox.asp validIpv6 matches exact fixture matrix, enforces limits, warns
     last_error: "",
   };
   ui.setStatusPayload({ ...baseStatus, ipv6: "0", ipv6_firewall: false, ipv6_dns_mode: "disabled" });
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   assert.equal(elements.get("ipv6State").textContent, "已停用");
 
   ui.setStatusPayload({ ...baseStatus, ipv6: "1", ipv6_firewall: true, ipv6_dns_mode: "reject-local" });
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   assert.equal(elements.get("ipv6State").textContent, "已启用（reject-local）");
   assert.equal(elements.get("ipv6State").className, "good");
 
   ui.setStatusPayload({ ...baseStatus, ipv6: "1", ipv6_firewall: false, ipv6_dns_mode: "nat-redirect" });
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   assert.equal(elements.get("ipv6State").textContent, "已启用（规则未生效）");
   assert.equal(elements.get("ipv6State").className, "bad");
 });
@@ -2476,7 +2588,7 @@ test("singbox.asp loads override, guards pending/dirty/stale-poll state, validat
   };
   ui.setStatusPayload(firstStatus);
   elements.get("singbox_ipv6").checked = true;
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   assert.equal(elements.get("ovr_route_mode").value, "global");
   assert.equal(elements.get("ovr_route_mode").disabled, false);
   assert.equal(elements.get("ovr_log_level").value, "debug");
@@ -2502,7 +2614,7 @@ test("singbox.asp loads override, guards pending/dirty/stale-poll state, validat
   ui.setManualPolls(true);
   elements.get("ovr_route_mode").value = "direct";
   sandbox.markOverrideDirty();
-  sandbox.refreshStatus(); // poll #0 starts before submit
+  sandbox.sbRefreshStatus(); // poll #0 starts before submit
   const beforeSubmit = ui.getSubmitted();
   sandbox.applySettings();
   assert.equal(ui.getSubmitted(), beforeSubmit + 1);
@@ -2522,26 +2634,26 @@ test("singbox.asp loads override, guards pending/dirty/stale-poll state, validat
   assert.equal(sandbox.overrideDirty, true);
 
   // Post-submit poll #1 returns same sampled timestamp -> still treated as stale.
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   ui.resolvePoll(1, firstStatus);
   assert.equal(elements.get("ovr_route_mode").value, "direct");
   assert.equal(sandbox.overrideDirty, true);
 
   // Unrelated cron poll #2 returns a NEWER sampled timestamp but still has OLD route_mode="global" -> must NOT clear overrideDirty or overwrite draft!
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   ui.resolvePoll(2, { ...firstStatus, sampled: "2026-11-24 12:00:03", last_error: "" });
   assert.equal(elements.get("ovr_route_mode").value, "direct");
   assert.equal(sandbox.overrideDirty, true);
 
   // Post-submit poll #3 returns newer sampled timestamp WITH last_error -> preserves draft and keeps overrideDirty true.
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   ui.resolvePoll(3, { ...firstStatus, sampled: "2026-11-24 12:00:05", last_error: "端口冲突" });
   assert.equal(elements.get("ovr_route_mode").value, "direct");
   assert.equal(sandbox.overrideDirty, true);
 
   // Re-submit and receive newer sampled timestamp WITHOUT last_error matching submitted route_mode="direct" -> clears overrideDirty and applies new status.
   sandbox.applySettings();
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   ui.resolvePoll(4, {
     ...firstStatus,
     sampled: "2026-11-24 12:00:10",
@@ -2617,7 +2729,7 @@ test("singbox.asp loads override, guards pending/dirty/stale-poll state, validat
 
   // Partial auth without saved password must fail.
   ui.setStatusPayload({ ...firstStatus, sampled: "2026-11-24 12:00:20", override: { ...firstStatus.override, route_mode: "direct", mixed_user: "", mixed_has_pass: false } });
-  sandbox.refreshStatus();
+  sandbox.sbRefreshStatus();
   sandbox.markMixedDirty();
   elements.get("ovr_mixed_user").value = "alice";
   elements.get("ovr_mixed_pass").value = "";
@@ -3104,7 +3216,7 @@ test("singbox.asp supports all_ipv4, dynamic hints, disabled selector sync, mode
       ipv6_strategy: "prefer_ipv6",
     },
   });
-  ui.sandbox.refreshStatus();
+  ui.sandbox.sbRefreshStatus();
   assert.equal(ui.elements.get("apiSecret").value, "");
   assert.equal(ui.elements.get("apiLink").value, "http://192.0.2.1:9090/ui/#/setup?hostname=192.0.2.1&port=9090");
   assert.match(ui.elements.get("modeState").textContent, /DNS 仅 IPv4/);

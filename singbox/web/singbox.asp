@@ -3,7 +3,6 @@
 <head>
 <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
 <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta http-equiv="Pragma" content="no-cache" />
 <meta http-equiv="Expires" content="-1" />
 <title>sing-box</title>
@@ -127,8 +126,68 @@ function showScope(clients, includeRouter) {
   });
 }
 
+var sbCloseWindow;
+function sbInitWindow() {
+  var dialog = el("sbWindow");
+  if (typeof dialog.showModal !== "function" || !window.CSS ||
+      !window.CSS.supports("container-type:inline-size") || !window.CSS.supports("selector(:has(*))")) return;
+  var panel = el("sb");
+  var host = panel.parentElement;
+  var button = el("sbExpand");
+  var nativeViewport = document.querySelector('meta[name="viewport"]');
+  var viewport = nativeViewport || document.createElement("meta");
+  if (!nativeViewport) viewport.name = "viewport";
+  var content = viewport.getAttribute("content");
+  var nativeWidth, visibleWidth, scrollLeft, scrollTop;
+
+  function setExpanded(expanded) {
+    button.setAttribute("aria-expanded", String(expanded));
+    button.title = expanded ? "收起面板" : "展开面板";
+    button.setAttribute("aria-label", button.title);
+    button.focus({preventScroll:true});
+  }
+  function expand() {
+    // 梅林菜单使用固定宽度。只有展开的插件面板需要设备宽度。
+    if (!nativeWidth) {
+      nativeWidth = window.innerWidth;
+      visibleWidth = window.visualViewport ? window.visualViewport.width : nativeWidth;
+      scrollLeft = window.scrollX;
+      scrollTop = window.scrollY;
+    }
+    viewport.content = "width=device-width, initial-scale=1";
+    if (!nativeViewport) document.head.appendChild(viewport);
+    dialog.appendChild(panel);
+    dialog.showModal();
+    setExpanded(true);
+  }
+  function collapse() {
+    if (!dialog.open) return;
+    // 用户可能在展开后旋转屏幕。按当前屏宽还原原来的可见范围。
+    var scale = window.innerWidth / visibleWidth;
+    dialog.close();
+    host.appendChild(panel);
+    // Chrome 直接删除临时标签后仍会沿用设备宽度。
+    viewport.content = "width=" + nativeWidth + ", initial-scale=" + scale;
+    window.requestAnimationFrame(function () {
+      if (dialog.open) return;
+      nativeWidth = null;
+      viewport.content = content || "";
+      if (!nativeViewport) viewport.remove();
+      else if (content === null) viewport.removeAttribute("content");
+    });
+    setExpanded(false);
+    window.scrollTo(scrollLeft, scrollTop);
+  }
+  button.hidden = false;
+  button.onclick = function () { if (dialog.open) collapse(); else expand(); };
+  dialog.oncancel = function (event) { event.preventDefault(); collapse(); };
+  dialog.onclick = function (event) { if (event.target === dialog) collapse(); };
+  return collapse;
+}
+
 function initial() {
   show_menu();
+  sbCloseWindow = sbInitWindow();
   el("singbox_enable").checked = setting("singbox_enable", "0") === "1";
   el("singbox_self").checked = setting("singbox_self", "0") === "1";
   el("singbox_ipv6").checked = setting("singbox_ipv6", "0") === "1";
@@ -139,7 +198,7 @@ function initial() {
   updateOverrideControls();
   updateClientWarning();
   refreshAll();
-  window.setInterval(refreshStatus, 5000);
+  window.setInterval(sbRefreshStatus, 5000);
 }
 function markOverrideDirty() {
   if (!overrideLoaded) return;
@@ -330,12 +389,12 @@ function saveSecret() {
   el("apiSecret").value = "";
   postAction("restart_singboxsecret", { singbox_secret: v }).done(function () {
     setApiNote("已提交。请查看事件日志确认结果。");
-    window.setTimeout(refreshStatus, 3000);
+    window.setTimeout(sbRefreshStatus, 3000);
   }).fail(function () { setApiNote("提交失败，请重试。"); });
 }
 function openPanel() { var v = el("apiLink").value; if (v) window.open(v, "_blank", "noopener"); }
 function setApiNote(msg) { text("apiNote", msg); }
-function refreshAll() { refreshStatus(); refreshClients(); refreshProxies(); refreshLog(); refreshUpload(); }
+function refreshAll() { sbRefreshStatus(); refreshClients(); refreshProxies(); refreshLog(); refreshUpload(); }
 
 // ------------------------------------------------------------ 提交到路由器
 // httpd 用 amng_custom 整体重写 custom_settings.txt（含其他插件的键），所以只发页面
@@ -516,6 +575,7 @@ function applySettings() {
   el("current_page").value = currentPage;
   el("next_page").value = currentPage;
   el("sbPending").hidden = true;
+  if (sbCloseWindow) sbCloseWindow();
   showLoading();
   el("applyForm").submit();
 }
@@ -556,7 +616,7 @@ function showUptime(s) {
   if (h) output.append(make("strong", h), make("small", "时"), " ");
   output.append(make("strong", s < 60 ? "<1" : m), make("small", "分"));
 }
-function refreshStatus() {
+function sbRefreshStatus() {
   var pollSeq = ++statusPollSeq;
   $.getJSON(EXT + "status.json?_=" + Date.now()).done(function (s) {
     if (pollSeq < latestStatusPollSeq) return;
@@ -1160,7 +1220,7 @@ function uploadConfig() {
     }).then(function (u) {
       text("uploadState", (u.state === "applied" ? "成功：" : "失败：") + u.message);
       el("uploadState").className = u.state === "applied" ? "good" : "bad";
-      refreshStatus();
+      sbRefreshStatus();
     }).catch(function (e) {
       text("uploadState", "失败：" + e.message);
       el("uploadState").className = "bad";
@@ -1170,20 +1230,19 @@ function uploadConfig() {
 }
 </script>
 <style type="text/css">
-/* 固件用表格定位侧栏。长节点名不能改变内容区宽度。 */
-#FormTitle {
-  width:760px !important; max-width:760px; table-layout:fixed; border:0; background:#191b1e
-}
 #sb {
   --paper:#191b1e; --field:#23262b; --hover:#2a2e33; --line:#32363b; --edge:#454950;
   --ink:#f5f5f4; --soft:#c3c6ca; --muted:#9fa5ad; --accent:#ff9659;
   --good:#83d4a8; --warn:#ffc17c; --bad:#ff968d; --gutter:28px;
   --mono:"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;
-  padding:0 var(--gutter); color:var(--ink); background:var(--paper); color-scheme:dark;
+  margin:0 4px 8px; border-radius:10px;
+  color:var(--ink); background:var(--paper); color-scheme:dark;
   font:400 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-text-size-adjust:100%; text-size-adjust:100%;
   font-variant-numeric:tabular-nums; text-align:left; text-shadow:none; overflow-wrap:anywhere
 }
 #sb, #sb * {box-sizing:border-box}
+#sb .sb-body {padding:0 var(--gutter)}
 #sb [hidden] {display:none !important}
 #sb :is(#coreVersion,#actionNote,#uploadState,#apiNote,#updateNote):empty {display:none}
 #sb :is(h1,h2,p,pre,button,input,select) {margin:0; padding:0; text-shadow:none; letter-spacing:normal}
@@ -1232,13 +1291,16 @@ function uploadConfig() {
 #sb .warn, #sb #updateNote, #sb #apiNote {color:var(--warn)}
 
 #sb .mast {padding:23px 0 22px; border-bottom:1px solid var(--line)}
-#sb .identity {gap:9px}
+#sb .identity {gap:9px; margin-right:auto}
 #sb .identity svg {width:26px; height:30px; fill:var(--accent); stroke:none}
-#sb h1 {font-size:25px; font-weight:650; letter-spacing:-1px; line-height:1.15}
-#sb #coreVersion {font:12px var(--mono); color:var(--muted); padding-top:5px}
-#sb #runState {display:flex; align-items:center; gap:7px; margin-left:10px; font-size:13px; font-weight:500}
+#sb h1 {display:none; font-size:25px; font-weight:650; letter-spacing:-1px; line-height:1.15}
+#sb #coreVersion {font:12px var(--mono); color:var(--muted)}
+#sb #runState {display:flex; align-items:center; gap:7px; font-size:19px; font-weight:600}
 #sb #runState:not(.good,.bad) {color:var(--muted)}
 #sb #runState::before {content:""; width:7px; height:7px; background:currentColor; border-radius:50%}
+#sb #sbExpand {width:34px; padding:0}
+#sb #sbExpand svg {width:19px; height:19px}
+#sb #sbExpand[aria-expanded=false] .collapse, #sb #sbExpand[aria-expanded=true] .expand {display:none}
 #sb .metrics {display:grid; grid-template-columns:23% 24% 35% 18%; padding:24px 0 16px}
 #sb .metrics > *, #sb #scopeToggle {
   display:block; min-width:0; padding:0; border:none; text-align:left; background:transparent; color:var(--ink)
@@ -1394,7 +1456,7 @@ function uploadConfig() {
 @media (prefers-reduced-motion:reduce) {
   #sb #flowPause, #sb .pulse {display:none; animation:none}
 }
-@media (max-width:620px) {
+@container sb-window (max-width:620px) {
   #sb .flow-choices {display:grid; grid-template-columns:auto 1fr auto; gap:0 12px}
   #sb .flow-choices label {grid-column:2}
   #sb .flow-choices button {grid-column:3; grid-row:1}
@@ -1408,12 +1470,12 @@ function uploadConfig() {
   #sb .flow-label small {font-size:11px}
   #sb .flow-col:last-child button, #sb .flow-head span:last-child {padding-left:8px}
 }
-@media (max-width:480px) {
+@container sb-window (max-width:480px) {
   #sb .flow-col:first-child button {position:relative; display:block}
   #sb .flow-col:first-child .device-icon {position:absolute; left:0; top:5px}
   #sb .flow-col:first-child strong {padding-left:20px; margin-bottom:3px}
 }
-@media (max-width:365px) {
+@container sb-window (max-width:365px) {
   #sb .flow-bar {font-size:11px}
   #sb #flowToggle {gap:2px; font-size:14px}
   #sb .flow-col:first-child button {display:flex; flex-direction:column; align-items:flex-start; gap:0; padding:0}
@@ -1479,37 +1541,28 @@ function uploadConfig() {
   font:12px/1.85 var(--mono)
 }
 #sb .controls {
-  position:sticky; bottom:0; z-index:2; border-top:1px solid var(--edge);
-  padding:18px 0 22px; background:var(--paper)
+  flex:none; margin:0 var(--gutter); border-top:1px solid var(--edge); padding:18px 0 22px
 }
-#sb :is(button,select,input,pre,summary) {scroll-margin-bottom:90px}
 #sb .enable {flex:none; cursor:pointer; gap:10px; margin-right:auto; font-size:13px}
 #sb #sbPending {flex:none; font-size:12px; color:var(--warn)}
 #sb button.apply {flex:none; background:var(--accent); border-color:var(--accent); color:#201912; font-weight:600; padding:8px 22px}
 #sb button.apply:enabled:hover {background:#ffab79; color:#201912}
 
-/* 固件菜单和横幅需要 998 px。窄屏可展开原菜单，保留固件的布局与操作。 */
-#sbMenu {display:none}
-@media (max-width:997px) {
-  #sbPage {margin:0}
-  #sbPage:has(#sbMenu[aria-expanded="false"]) {background-color:#191b1e}
-  #sbMenu {
-    position:sticky; left:0; display:flex; align-items:center; gap:9px; width:100%;
-    padding:12px 18px; border:0; background:#21333e; color:#e0e8ed; cursor:pointer;
-    font:500 13px/1.5 system-ui,sans-serif
-  }
-  #sbMenu[aria-expanded="true"]::after {content:"收起"; margin-left:auto}
-  #sbMenu[aria-expanded="false"] ~ :is(#TopBanner,#footer),
-  #sbMenu[aria-expanded="false"] ~ .content > tbody > tr > td:not(#sbColumn),
-  #sbMenu[aria-expanded="false"] ~ .content #tabMenu {display:none}
-  #sbMenu[aria-expanded="false"] ~ .content {width:100%; table-layout:fixed; padding:0; background:#191b1e}
-  #sbMenu[aria-expanded="false"] ~ .content #sbColumn > div {margin-top:0 !important}
-  #sbMenu[aria-expanded="false"] ~ .content #sbWrap {width:100%; table-layout:fixed}
-  #sbMenu[aria-expanded="false"] ~ .content #FormTitle {
-    width:100% !important; margin:auto; height:auto !important
-  }
+#sbWindow {
+  container:sb-window / inline-size; width:min(956px,96vw); max-width:none;
+  max-height:96vh; max-height:96dvh; overscroll-behavior:contain; color-scheme:dark;
+  background:#191b1e; border:0; padding:0; border-radius:10px
 }
-@media (max-width:740px) {
+#sbWindow::backdrop {background:#081018cc}
+#sbWindow #sb {margin:0; display:flex; flex-direction:column; max-height:inherit}
+#sbWindow .sb-body {overflow:auto}
+#sbWindow #sb h1 {display:block}
+#sbWindow #sb #runState {order:1; margin-left:10px; font-size:13px; font-weight:500}
+html:has(#sbWindow[open]), body:has(#sbWindow[open]) {overflow:hidden}
+@media (max-width:700px) {
+  #sbWindow {width:100vw; max-height:100vh; max-height:100dvh; border-radius:0}
+}
+@container sb-window (max-width:740px) {
   #sb {--gutter:18px}
   #sb #sbTabs {gap:20px}
   #sb .metrics {grid-template-columns:21% 22% 38% 19%}
@@ -1520,14 +1573,15 @@ function uploadConfig() {
   #sb .delay.measured::before, #sb .delay.measured::after {left:6px; width:calc(100% - 86px)}
   #sb #clientTable label {font-size:12px}
 }
-@media (max-width:620px) {
-  #sb {display:grid; grid-template-columns:minmax(0,1fr) auto}
-  #sb > *, #sb .identity, #sb #sbTabs {grid-column:1 / -1}
+@container sb-window (max-width:620px) {
+  #sb .sb-body {display:grid; grid-template-columns:minmax(0,1fr) auto}
+  #sb .sb-body > *, #sb .identity, #sb #sbTabs {grid-column:1 / -1}
   #sb .mast, #sb .tabbar {display:contents}
-  #sb .identity {grid-row:1; padding:20px 0 12px}
+  #sb .identity {grid-row:1; margin-right:44px; padding:20px 0 12px}
   #sb .identity svg {width:23px; height:26px}
+  #sb #sbExpand {grid-area:1/2; align-self:center; justify-self:end; margin-top:8px}
   #sb h1 {font-size:23px}
-  #sb #runState {margin-left:auto}
+  #sbWindow #sb #runState {margin-left:auto}
   #sb .mast .line {grid-area:2/1; gap:12px}
   #sb .mast button {padding:5px 8px}
   #sb .mast button.plain {padding:5px 0}
@@ -1574,15 +1628,15 @@ function uploadConfig() {
   #sb #actionNote {width:100%; order:-1}
   #sb button.apply {padding:9px 14px}
 }
-@media (max-width:480px) {
+@container sb-window (max-width:480px) {
   #sb .metrics {grid-template-columns:20% 22% 40% 18%}
   #sb .metrics span {font-size:12px}
-  #sb .metrics strong, #sb .metrics #uptime {font-size:clamp(18px,5vw,23px)}
+  #sb .metrics strong, #sb .metrics #uptime {font-size:clamp(18px,5cqi,23px)}
   #sb .metrics small, #sb #uptime small {margin-left:2px; font-size:11px}
   #sb #scopeToggle svg {margin-left:4px}
   #sb .details {font-size:11px}
 }
-@media (max-width:360px) {
+@container sb-window (max-width:360px) {
   #sb {--gutter:12px}
   #sb .device-name {align-items:flex-start; flex-direction:column; gap:3px; font-size:12px}
   #sb #coreVersion {display:none}
@@ -1595,31 +1649,31 @@ function uploadConfig() {
 }
 </style>
 </head>
-<body onload="initial();" class="bg" id="sbPage">
-<button id="sbMenu" type="button" aria-expanded="false" aria-controls="TopBanner mainMenu subMenu tabMenu"
-        onclick="this.setAttribute('aria-expanded', this.getAttribute('aria-expanded') !== 'true');">
-  <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 4h16M1 9h16M1 14h16"/></svg>
-  路由器菜单
-</button>
+<body onload="initial();" class="bg">
 <div id="TopBanner"></div>
 <div id="Loading" class="popup_bg"></div>
 <table class="content" align="center" cellpadding="0" cellspacing="0">
 <tr>
 <td width="17">&nbsp;</td>
 <td valign="top" width="202"><div id="mainMenu"></div><div id="subMenu"></div></td>
-<td valign="top" id="sbColumn">
+<td valign="top">
 <div id="tabMenu" class="submenuBlock"></div>
-<table width="98%" border="0" align="left" cellpadding="0" cellspacing="0" id="sbWrap"><tr><td valign="top">
-<table width="760" cellspacing="0" cellpadding="0" class="FormTitle" id="FormTitle"><tbody><tr><td valign="top">
+<table width="98%" border="0" align="left" cellpadding="0" cellspacing="0"><tr><td valign="top">
+<table width="760px" border="0" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTitle" id="FormTitle" style="table-layout:fixed">
+<tbody><tr bgcolor="#4D595D"><td valign="top">
+<div>&nbsp;</div>
+<div class="formfonttitle">sing-box</div>
+<div style="margin:10px 0 10px 5px;" class="splitLine"></div>
 <main id="sb" lang="zh-CN" oninput="sbMarkPending(event.target);">
+<div class="sb-body">
   <header class="mast">
     <div class="identity">
       <svg viewBox="0 0 32 36" aria-hidden="true">
         <path d="m16 0 15.6 9-5.2 3L16 6l-5.2 3 20.8 12v6L16 36 .4 27l5.2-3L16 30l5.2-3L.4 15V9z"/>
       </svg>
       <h1>sing-box</h1>
-      <span id="coreVersion"></span>
       <span id="runState" role="status">读取中…</span>
+      <span id="coreVersion"></span>
     </div>
     <div class="line">
       <button type="button" class="plain" onclick="restartSingbox();">重启服务</button>
@@ -1628,6 +1682,12 @@ function uploadConfig() {
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12l8-8M4.5 4H12v7.5"/></svg>
       </button>
     </div>
+    <button type="button" id="sbExpand" class="plain" title="展开面板" aria-label="展开面板" aria-expanded="false" aria-controls="sbWindow" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path class="expand" d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/>
+        <path class="collapse" d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5"/>
+      </svg>
+    </button>
   </header>
 
   <section class="overview" aria-label="运行状态">
@@ -1855,19 +1915,21 @@ function uploadConfig() {
     <h2>运行日志</h2>
     <pre id="log" tabindex="0" aria-label="运行日志">正在读取运行日志…</pre>
   </section>
+</div>
 
-  <div class="controls">
-    <label class="line enable"><input id="singbox_enable" type="checkbox" role="switch" />启用代理</label>
-    <span id="actionNote" role="status"></span>
-    <span id="sbPending" role="status" hidden>修改待应用</span>
-    <button type="button" class="apply" onclick="applySettings();">应用设置</button>
-  </div>
+<div class="controls">
+  <label class="line enable"><input id="singbox_enable" type="checkbox" role="switch" />启用代理</label>
+  <span id="actionNote" role="status"></span>
+  <span id="sbPending" role="status" hidden>修改待应用</span>
+  <button type="button" class="apply" onclick="applySettings();">应用设置</button>
+</div>
 </main>
 </td></tr></tbody></table>
 </td></tr></table>
 </td></tr>
 </table>
 <div id="footer"></div>
+<dialog id="sbWindow" aria-label="sing-box"></dialog>
 <form id="applyForm" method="post" action="/start_apply.htm" target="hidden_frame">
 <input type="hidden" name="current_page" id="current_page" value="" /><input type="hidden" name="next_page" id="next_page" value="" />
 <input type="hidden" name="action_mode" value="apply" /><input type="hidden" name="action_script" id="action_script" value="restart_singbox" />
