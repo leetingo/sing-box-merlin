@@ -793,6 +793,23 @@ test("singbox.sh valid_clients normalizes, deduplicates, and resists shell globb
   assert.equal(lines.includes("canary-file"), false);
 });
 
+test("singbox.sh sample_status passes the selected LAN, IPv6 mode and MAC to sbhelper", (t) => {
+  const h = createMerlinHarness(t);
+  const mac = "aa:bb:cc:dd:ee:01";
+  h.setSettings({ singbox_ipv6: "1", singbox_clients: mac.toUpperCase() });
+  fs.appendFileSync(path.join(h.procDir, "net/arp"), [
+    `192.0.2.10 0x1 0x2 ${mac} * br7`,
+    "192.0.2.11 0x1 0x2 aa:bb:cc:dd:ee:02 * br0",
+  ].join("\n") + "\n");
+  const result = h.runFn("lan_if() { echo br7; }\nsample_status");
+  assert.equal(result.status, 0, result.stderr);
+  const status = JSON.parse(fs.readFileSync(path.join(h.webDir, "status.json")));
+  assert.equal(status.ipv6, "1");
+  assert.equal(status.clients, mac);
+  const clients = JSON.parse(fs.readFileSync(path.join(h.webDir, "clients.json")));
+  assert.deepEqual(clients, [{ ip: "192.0.2.10", mac, name: "" }]);
+});
+
 test("mainland IP bypass retains the active policy on invalid rules and removes both sets when disabled", (t) => {
   const h = createMerlinHarness(t);
   h.writeConfig(makeRouterConfig({ dualStack: true }));
@@ -1380,42 +1397,99 @@ function loadWebUiContext(initialSettings = {}) {
 
   const alerts = [];
   let submitted = 0;
-  let checkboxes = [];
+  let checkboxes;
   let focused;
-
-  const makeEl = (id) => ({
-    id,
-    value: "",
-    placeholder: "",
-    checked: false,
-    disabled: id.startsWith("ovr_"),
-    textContent: "",
-    className: "",
-    style: { display: "" },
-    append(...nodes) {
-      (this.children ??= []).push(...nodes);
-      this.textContent += nodes.map((node) => typeof node === "string" ? node : node.textContent).join("");
-    },
-    focus() { focused = id; },
-    getAttribute(name) { return this[name]; },
-    setAttribute(name, value) { this[name] = value; },
-    submit() {
-      submitted += 1;
-    },
-  });
+  const observers = new Map();
+  function makeEl(id, localName, namespaceURI = "http://www.w3.org/1999/xhtml") {
+    const attrs = new Map();
+    const el = {
+      id, localName, namespaceURI, parentElement: null, childNodes: [],
+      value: "", placeholder: "", className: "", dataset: {},
+      checked: false, disabled: id.startsWith("ovr_"),
+      style: { display: "", setProperty(k, v) { this[k] = v; }, removeProperty(k) { delete this[k]; } },
+      get children() { return this.childNodes.filter(n => typeof n !== "string"); },
+      get firstChild() { return this.childNodes[0] ?? null; },
+      get rows() { return this.mockRows ?? this.children; },
+      set rows(rows) { this.mockRows = rows; },
+      get textContent() { return this.childNodes.map(n => typeof n === "string" ? n : n.textContent).join(""); },
+      set textContent(value) {
+        for (const child of this.children) child.parentElement = null;
+        this.childNodes = value === "" ? [] : [String(value)];
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (typeof n !== "string") {
+            n.parentElement?.removeChild(n);
+            n.parentElement = this;
+          }
+          this.childNodes.push(n);
+        }
+      },
+      appendChild(n) { this.append(n); return n; },
+      removeChild(n) {
+        const i = this.childNodes.indexOf(n);
+        assert.notEqual(i, -1);
+        this.childNodes.splice(i, 1);
+        n.parentElement = null;
+      },
+      replaceWith(n) {
+        const parent = this.parentElement;
+        n.parentElement?.removeChild(n);
+        parent.childNodes[parent.childNodes.indexOf(this)] = n;
+        n.parentElement = parent;
+        this.parentElement = null;
+      },
+      contains(n) { return this === n || this.children.some(c => c.contains(n)); },
+      querySelectorAll(selector) {
+        return this.children.flatMap(c => {
+          let matches = c.localName === selector;
+          if (selector === "[data-mask]") matches = c.dataset.mask !== undefined;
+          if (selector === ".address input") matches = c.localName === "input" && this.classList.contains("address");
+          const nested = c.querySelectorAll(selector);
+          return matches ? [c, ...nested] : nested;
+        });
+      },
+      getAttribute(name) {
+        if (name.startsWith("data-")) return this.dataset[name.slice(5)] ?? null;
+        return attrs.get(name) ?? null;
+      },
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+        if (name.startsWith("data-")) this.dataset[name.slice(5)] = String(value);
+        if (name === "class") this.className = value;
+        if (name === "title") this.title = value;
+      },
+      focus() { focused = id; },
+      select() { this.focus(); },
+      submit() { submitted++; },
+    };
+    el.classList = {
+      contains(cls) { return el.className.split(/\s+/).includes(cls); },
+      toggle(cls, on = !this.contains(cls)) {
+        const names = new Set(el.className.split(/\s+/).filter(Boolean));
+        if (on) names.add(cls);
+        else names.delete(cls);
+        el.className = [...names].join(" ");
+        return on;
+      },
+      add(cls) { this.toggle(cls, true); },
+      remove(cls) { this.toggle(cls, false); },
+    };
+    return el;
+  }
   const elements = new Map();
   const tabs = [];
   for (const [tag, id] of asp.split("</head>")[1].matchAll(/<\w+\b[^>]*\sid="([^"]+)"[^>]*>/g)) {
     assert.ok(!elements.has(id), `duplicate element id: ${id}`);
-    const element = makeEl(id);
-    element.hidden = /\shidden\b/.test(tag);
-    if (tag.includes('role="tab"')) {
-      element.setAttribute("aria-controls", tag.match(/aria-controls="([^"]+)"/)[1]);
-      element.setAttribute("aria-selected", tag.match(/aria-selected="([^"]+)"/)[1]);
-      tabs.push(element);
+    const element = makeEl(id, tag.match(/^<(\w+)/)[1]);
+    for (const [, name, value] of tag.matchAll(/\s(aria-[\w-]+|title)="([^"]*)"/g)) {
+      element.setAttribute(name, value);
     }
+    element.hidden = /\shidden\b/.test(tag);
+    if (tag.includes('role="tab"')) tabs.push(element);
     elements.set(id, element);
   }
+  elements.get("sb").append(elements.get("clientTable"), elements.get("flowInfo"));
   const rmemSelect = asp.match(/<select\b[^>]*\bid="singbox_rmem"[^>]*>([\s\S]*?)<\/select>/)[1];
   const rmemOptions = Array.from(rmemSelect.matchAll(/<option value="([^"]+)"/g), (match) => match[1]);
   const rmem = elements.get("singbox_rmem");
@@ -1429,18 +1503,29 @@ function loadWebUiContext(initialSettings = {}) {
   elements.get("ovr_mixed_port").value = "7890";
 
   let nextStatusPayload = null;
+  let clientsPayload;
   let manualPolls = false;
   const pendingPolls = [];
   const sandbox = {
     btoa: globalThis.btoa,
     atob: globalThis.atob,
     TextEncoder: globalThis.TextEncoder,
-    window: { location: { pathname: "/user1.asp" }, setInterval() {}, setTimeout() {} },
+    window: {
+      location: { pathname: "/user1.asp" }, setInterval() {}, setTimeout() {},
+      requestAnimationFrame(fn) { fn(); },
+      ResizeObserver: class {
+        constructor(fn) { this.fn = fn; }
+        observe(node) { observers.set(node, this.fn); }
+      },
+    },
     document: {
-      createElement: () => makeEl(""),
+      createElement: tag => makeEl("", tag),
+      createElementNS: (ns, tag) => makeEl("", tag, ns),
       getElementById: (id) => elements.get(id) ?? null,
       querySelectorAll(sel) {
-        if (sel === "#clientTable input[type=checkbox]") return checkboxes;
+        if (sel === "#clientTable input[type=checkbox]") {
+          return checkboxes ?? elements.get("clientTable").querySelectorAll("input").filter(n => n.type === "checkbox");
+        }
         if (sel === "#sbTabs [role=tab]") return tabs;
         return [];
       },
@@ -1453,7 +1538,8 @@ function loadWebUiContext(initialSettings = {}) {
       get: () => ({ done() { return { fail() {} }; } }),
       getJSON: (url) => ({
         done(cb) {
-          if (String(url || "").includes("status.json")) {
+          if (url.includes("clients.json") && clientsPayload) cb(clientsPayload);
+          if (url.includes("status.json")) {
             if (manualPolls) pendingPolls.push(cb);
             else if (nextStatusPayload) cb(nextStatusPayload);
           }
@@ -1477,6 +1563,11 @@ function loadWebUiContext(initialSettings = {}) {
     setCheckboxes: (list) => {
       checkboxes = list;
     },
+    resizeName(label, clientHeight, scrollHeight) {
+      Object.assign(label, { clientHeight, scrollHeight });
+      observers.get(label)([{ target: label }]);
+    },
+    setClientsPayload(list) { clientsPayload = list; },
     setStatusPayload: (payload) => {
       nextStatusPayload = payload;
     },
@@ -1572,6 +1663,161 @@ test("singbox.asp maps devices, matched rules and nodes without inventing paths"
     sandbox.sbFlows.update(sample);
     assert.equal(elements.get("flowPanel").hidden, true);
   }
+});
+
+test("singbox.asp expands names only when the visible text exceeds two lines", () => {
+  const { sandbox, resizeName } = loadWebUiContext();
+  for (const value of ["workstation-ethernet-office-01", "短中文名", "跨区域媒体服务线路备用节点"]) {
+    const field = sandbox.nameField("div", value, "grow");
+    const label = field.firstChild;
+    resizeName(label, 0, 63);
+    assert.equal(field.querySelectorAll("summary").length, 0);
+    resizeName(label, 42, 42);
+    assert.equal(field.querySelectorAll("summary").length, 0);
+    resizeName(label, 42, 63);
+    const details = field.firstChild;
+    assert.equal(details.localName, "details");
+    assert.equal(details.firstChild.title, value);
+    assert.equal(field.textContent, value);
+    resizeName(label, 42, 84);
+    assert.equal(field.querySelectorAll("summary").length, 1);
+    details.open = true;
+    resizeName(label, 84, 84);
+    assert.equal(field.firstChild, details);
+    details.open = false;
+    resizeName(label, 42, 42);
+    assert.equal(field.firstChild, label);
+    assert.equal(field.textContent, value);
+  }
+});
+
+test("singbox.asp keeps the pause button name stable and exposes its pressed state", () => {
+  const { sandbox, elements } = loadWebUiContext();
+  const pause = elements.get("flowPause");
+  function check(paused) {
+    assert.equal(pause.getAttribute("aria-label"), "暂停流向动画");
+    assert.equal(pause.getAttribute("aria-pressed"), String(paused));
+    assert.equal(pause.title, paused ? "播放流向动画" : "暂停流向动画");
+    assert.equal(elements.get("flowMap").classList.contains("paused"), paused);
+  }
+  check(false);
+  sandbox.sbFlows.pause();
+  check(true);
+  sandbox.sbFlows.pause();
+  check(false);
+});
+
+test("singbox.asp renders sampled paths, links device controls and pages the graph", () => {
+  const mac = "02:11:22:33:44:55";
+  const ip = "192.0.2.2";
+  const ui = loadWebUiContext({ singbox_clients: mac });
+  const { sandbox, elements } = ui;
+  const chart = sandbox.sbFlows;
+  const map = elements.get("flowMap");
+  const info = elements.get("flowInfo");
+  const rows = [
+    { source: ip, rule: "domain", group: "Group", node: "A", count: 7 },
+    { source: "router", rule: "final", group: "Default", node: "B", count: 6 },
+    { source: ip, rule: "private", node: "direct", count: 5 },
+    { source: "", rule: "domain", group: "Group", node: "A", count: 4 },
+    { source: "router", rule: "ruleset", group: "Work", node: "A", count: 3 },
+    { source: "", rule: "domain", group: "Group", node: "B", count: 2 },
+    { source: ip, rule: "protocol", node: "<img src=x>", count: 1 },
+  ];
+  const sample = { running: true, connections: 28, flows: rows };
+  chart.update(sample);
+  assert.equal(elements.get("flowPanel").hidden, false);
+  assert.equal(elements.get("flowCount").textContent, "27 / 28 条连接");
+  assert.equal(elements.get("flowPage").textContent, "1 / 2");
+  assert.equal(elements.get("flowPrev").disabled, true);
+  assert.equal(elements.get("flowNext").disabled, false);
+  assert.match(map.textContent, /未命名设备/);
+  ui.setClientsPayload([{ ip, mac, name: "ThinkPad" }, { ip: ip + "0", mac: "", name: "TV" }]);
+  sandbox.refreshClients();
+  assert.deepEqual(map.children.map(c => c.localName), ["div", "svg", "div", "svg", "div"]);
+  assert.equal(map.style.height, "208px");
+  const [devices, left, rules, right, nodes] = map.children;
+  assert.deepEqual([devices, rules, nodes].map(c => c.children.length), [3, 4, 3]);
+  const device = devices.firstChild;
+  assert.match(device.textContent, /ThinkPad/);
+  assert.equal(device.firstChild.dataset.kind, "laptop");
+  for (const svg of [left, right]) {
+    assert.equal(svg.namespaceURI, "http://www.w3.org/2000/svg");
+    assert.equal(svg.getAttribute("viewBox"), "0 0 100 208");
+    assert.equal(svg.children.length, 5);
+    for (const g of svg.children) {
+      assert.equal(g.localName, "g");
+      assert.deepEqual(g.children.map(p => p.className), ["track", "pulse"]);
+      assert.equal(g.children[0].getAttribute("d"), g.children[1].getAttribute("d"));
+      assert.match(g.children[1].style.animationDelay, /s$/);
+    }
+  }
+
+  const bright = n => !n.classList.contains("dim");
+  device.onfocus();
+  assert.deepEqual(nodes.children.map(bright), [true, false, true]);
+  device.onblur();
+  assert.ok(nodes.children.every(bright));
+  device.onclick();
+  assert.equal(info.hidden, false);
+  assert.equal(device.getAttribute("aria-pressed"), "true");
+  const paths = info.children.filter(n => n.classList.contains("line"));
+  assert.deepEqual(paths.map(n => n.children.map(c => c.textContent)), [
+    ["ThinkPad → 域名规则 → Group → A", "7 条"],
+    ["ThinkPad → 私有地址 → direct", "5 条"],
+  ]);
+  assert.equal(map.querySelectorAll("g").filter(bright).length, 4);
+  chart.update(sample);
+  assert.equal(map.firstChild, devices);
+  assert.equal(info.hidden, false);
+
+  const [pickIP, pickMAC] = info.querySelectorAll("input");
+  assert.deepEqual([pickIP.checked, pickMAC.checked], [false, true]);
+  pickIP.checked = true;
+  pickIP.onchange();
+  assert.deepEqual(Array.from(sandbox.collectClients()), [ip, mac]);
+  info.querySelectorAll("button")[0].onclick();
+  assert.equal(ui.getFocused(), "clientSearch");
+  assert.equal(elements.get("sb-devices").hidden, false);
+  const table = elements.get("clientTable");
+  assert.deepEqual(table.rows.map(r => r.hidden), [false, true]);
+  const savedMAC = table.querySelectorAll("input")[1];
+  savedMAC.checked = false;
+  savedMAC.onchange();
+  assert.equal(pickMAC.checked, false);
+  assert.equal(ui.getSubmitted(), 0);
+
+  sandbox.sbShowTab(elements.get("sb-tab-groups"));
+  rules.firstChild.onclick();
+  assert.equal(info.querySelectorAll("input").length, 0);
+  assert.deepEqual(nodes.children.map(bright), [true, true, false]);
+  nodes.children[1].onclick();
+  assert.deepEqual(devices.children.map(bright), [false, true, true]);
+  nodes.children[1].onclick();
+  assert.equal(info.hidden, true);
+  devices.children[1].onclick();
+  assert.equal(info.querySelectorAll("input").length, 0);
+  chart.step(1);
+  assert.equal(info.hidden, true);
+  assert.equal(elements.get("flowPage").textContent, "2 / 2");
+  assert.equal(elements.get("flowNext").disabled, true);
+  assert.equal(elements.get("flowPrev").disabled, false);
+  assert.equal(elements.get("flowCount").textContent, "1 / 28 条连接");
+  assert.match(map.textContent, /<img src=x>/);
+  assert.equal(map.querySelectorAll("img").length, 0);
+  chart.step(-1);
+  map.firstChild.firstChild.onclick();
+  assert.deepEqual(info.querySelectorAll("input").map(n => n.checked), [true, false]);
+  chart.step(1);
+  chart.update({ running: true, connections: 7, flows: rows.slice(0, 1) });
+  assert.equal(elements.get("flowPages").hidden, true);
+  assert.equal(elements.get("flowCount").textContent, "7 条连接");
+  chart.toggle();
+  assert.equal(elements.get("flowToggle").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("flowBody").hidden, true);
+  chart.toggle();
+  chart.update(null);
+  assert.equal(elements.get("flowPanel").hidden, true);
 });
 
 test("singbox.asp chooses device icons from the hostname with a generic fallback", () => {
@@ -3128,7 +3374,35 @@ test("push.sh requires an explicit SSH target and writes private bundles", (t) =
     encoding: "utf8", cwd: h.root,
     env: { ...process.env, PATH: path.join(h.root, "bin") + ":" + process.env.PATH, SSH_OPTS: "" },
   });
-  fs.writeFileSync(path.join(h.root, "bin/ssh"), '#!/bin/sh\nprintf "%s" "$1" > target\ncat > sent.tgz\n', { mode: 0o755 });
+  const remote = path.join(h.root, "remote");
+  const remoteBin = path.join(h.root, "remote-bin");
+  const received = path.join(h.root, "received");
+  fs.mkdirSync(remote);
+  fs.mkdirSync(remoteBin);
+  for (const tool of ["mkdir", "rmdir", "cat", "rm", "sh", "cp"]) {
+    fs.symlinkSync("/bin/" + tool, path.join(remoteBin, tool));
+  }
+  // exec preserves the PID used to pre-create the fallback path. The new shell gets its options from push.sh.
+  fs.writeFileSync(path.join(h.root, "bin/ssh"), `#!/bin/dash
+set -eu
+printf '%s' "$1" > target
+printf '%s' "$2" | sed -e 's|/tmp/singbox-bundle|./remote/singbox-bundle|g' \\
+  -e 's|/jffs/addons/singbox/singbox.sh|./installer|g' > remote.sh
+export PATH="$PWD/remote-bin"
+if [ -f collision ]; then
+  mkdir "remote/singbox-bundle.$$"
+  printf 'untouched' > "remote/singbox-bundle.$$/bundle.tgz"
+fi
+exec /bin/dash remote.sh
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(h.root, "installer"), `#!/bin/dash
+set -eu
+[ "$1" = install-bundle ]
+case "$2" in ./remote/singbox-bundle.*/bundle.tgz) ;; *) exit 24 ;; esac
+printf '%s' "$2" > package-path
+cp -Rp "\${2%/*}" received
+if [ -f fail ]; then exit 23; fi
+`);
   fs.mkdirSync(rules);
   fs.writeFileSync(path.join(rules, "extra.json"), "private");
   fs.writeFileSync(path.join(rules, "test.json"), '{"version":2,"rules":[{"domain":["example.org"]}]}');
@@ -3150,7 +3424,34 @@ test("push.sh requires an explicit SSH target and writes private bundles", (t) =
   const install = h.runCmd(["install-bundle", archive]);
   assert.equal(install.status, 0, install.stdout + install.stderr);
   assert.equal(fs.statSync(path.join(h.dataDir, "config.json")).mode & 0o777, 0o600);
-  assert.equal(push(config, rules, "user@router.example").status, 0);
+  const send = () => push(config, rules, "user@router.example");
+  const mktemp = path.join(remoteBin, "mktemp");
+  fs.symlinkSync("/usr/bin/mktemp", mktemp);
+  for (const fallback of [false, true]) {
+    if (fallback) fs.unlinkSync(mktemp);
+    for (const fail of [false, true]) {
+      const flag = path.join(h.root, "fail");
+      if (fail) fs.writeFileSync(flag, "");
+      const result = send();
+      assert.equal(result.status, fail ? 23 : 0, result.stderr);
+      const dest = fs.readFileSync(path.join(h.root, "package-path"), "utf8");
+      assert.match(dest, fallback ? /singbox-bundle\.\d+\/bundle\.tgz$/ : /singbox-bundle\.\w{8}\/bundle\.tgz$/);
+      const bundle = path.join(received, "bundle.tgz");
+      assert.equal(fs.statSync(received).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(bundle).mode & 0o777, 0o600);
+      assert.deepEqual(JSON.parse(execFileSync("tar", ["-xzOf", bundle, "config.json"])), cfg);
+      assert.deepEqual(fs.readdirSync(remote), []);
+      fs.rmSync(received, { recursive: true });
+      if (fail) fs.unlinkSync(flag);
+    }
+  }
+  fs.writeFileSync(path.join(h.root, "collision"), "");
+  const collision = send();
+  assert.equal(collision.status, 1, collision.stderr);
+  assert.equal(fs.existsSync(received), false);
+  const leftover = fs.readdirSync(remote);
+  assert.equal(leftover.length, 1);
+  assert.equal(fs.readFileSync(path.join(remote, leftover[0], "bundle.tgz"), "utf8"), "untouched");
   assert.equal(fs.readFileSync(path.join(h.root, "target"), "utf8"), "user@router.example");
   const manifest = path.join(rules, "manifest.json");
   fs.writeFileSync(manifest, "[]");

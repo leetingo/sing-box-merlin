@@ -47,14 +47,36 @@ function make(tag, value, cls) {
   if (cls) node.className = cls;
   return node;
 }
-function nameField(tag, value, cls) {
-  if (value.length <= 20) return make(tag, value, cls);
-  var field = make(tag, undefined, cls);
-  var details = make("details");
-  var summary = make("summary", value);
-  summary.title = value;
+function sbFitName(label) {
+  if (!label.clientHeight) return;
+  var parent = label.parentElement;
+  var details = parent.localName === "summary" ? parent.parentElement : null;
+  if (details && details.open) return;
+  if (label.scrollHeight <= label.clientHeight + 1) {
+    if (details) details.replaceWith(label);
+    return;
+  }
+  if (details) return;
+  details = make("details");
+  var summary = make("summary");
+  summary.title = label.textContent;
+  label.replaceWith(details);
   details.appendChild(summary);
-  field.appendChild(details);
+  summary.appendChild(label);
+  details.ontoggle = function () { if (!details.open) sbFitName(label); };
+}
+// 隐藏的标签页没有可测量的宽度。等名称可见后，再按实际行高判断。
+var sbNameObserver = window.ResizeObserver && new window.ResizeObserver(function (entries) {
+  window.requestAnimationFrame(function () {
+    entries.forEach(function (entry) { sbFitName(entry.target); });
+  });
+});
+function nameField(tag, value, cls) {
+  if (!sbNameObserver) return make(tag, value, cls);
+  var field = make(tag, undefined, cls);
+  var label = make("span", value, "name-text");
+  field.appendChild(label);
+  sbNameObserver.observe(label);
   return field;
 }
 
@@ -927,7 +949,6 @@ var sbFlows = (function () {
       var paused = el("flowMap").classList.toggle("paused");
       var b = el("flowPause");
       b.title = paused ? "播放流向动画" : "暂停流向动画";
-      b.setAttribute("aria-label", b.title);
       b.setAttribute("aria-pressed", String(paused));
     }
   };
@@ -1282,9 +1303,10 @@ function uploadConfig() {
 #sb .data summary::-webkit-details-marker {display:none}
 #sb .data summary::before {content:"▸"; position:absolute; left:0; top:0; color:var(--muted)}
 #sb .data details[open] summary::before {content:"▾"}
-#sb .data details:not([open]) summary {
-  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden
+#sb .data .name-text {
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere
 }
+#sb .data details[open] .name-text {display:block; -webkit-line-clamp:unset; overflow:visible}
 #sb .data summary:focus-visible {outline-offset:-1px}
 #sb .picker {position:relative}
 #sb .picker::after {

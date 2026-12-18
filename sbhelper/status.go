@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +19,8 @@ type StatusInput struct {
 	Version, PID, IPv6, IPv6DNSMode, APIHost, Clients, LanIf, Latest string
 	Firewall, IPv6Firewall                                           bool
 	Override                                                         Override
+	localAddrs                                                       []netip.Addr
+	neighbors                                                        map[netip.Addr]string
 }
 
 const timeLayout = "2006-01-02 15:04:05"
@@ -39,6 +45,10 @@ func sampleStatus(env Env, in StatusInput) error {
 	if in.PID != "" {
 		rss, uptime = procStats(env, in.PID)
 		if data, err := env.callAPI(in.APIHost, "GET", "/connections", nil, 3*time.Second); err == nil {
+			in.localAddrs = routerAddrs(env.ProcDir)
+			if in.IPv6 == "1" && in.LanIf != "" && len(clients) > 0 {
+				in.neighbors = lanNeighbors(in.LanIf)
+			}
 			conns, flows = connectionSnapshot(data, cfg, clients, in)
 		}
 		if data, err := env.callAPI(in.APIHost, "GET", "/proxies", nil, 5*time.Second); err == nil {
@@ -98,6 +108,67 @@ func sampleStatus(env Env, in StatusInput) error {
 		}
 	}
 	return nil
+}
+
+// OUTPUT 重定向前，内核可能已经选用 WAN 地址。只认本机地址，不匹配整段路由。
+func routerAddrs(procDir string) []netip.Addr {
+	var addrs []netip.Addr
+	if f, err := os.Open(filepath.Join(procDir, "net/fib_trie")); err == nil {
+		defer f.Close()
+		var leaf netip.Addr
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			switch {
+			case len(fields) == 2 && fields[0] == "|--":
+				leaf, _ = netip.ParseAddr(fields[1])
+			case len(fields) >= 3 && strings.HasPrefix(fields[0], "/"):
+				if leaf.Is4() && fields[0] == "/32" && fields[2] == "LOCAL" {
+					addrs = append(addrs, leaf)
+				}
+			default:
+				leaf = netip.Addr{}
+			}
+		}
+	}
+	for _, line := range strings.Split(readTrimmed(filepath.Join(procDir, "net/if_inet6")), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 6 || len(fields[0]) != 32 {
+			continue
+		}
+		if b, err := hex.DecodeString(fields[0]); err == nil {
+			addrs = append(addrs, netip.AddrFrom16([16]byte(b)))
+		}
+	}
+	return addrs
+}
+
+func lanNeighbors(lanIf string) map[netip.Addr]string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, "ip", "-6", "neigh", "show", "dev", lanIf).Output()
+	if err != nil {
+		return nil
+	}
+	neighbors := make(map[netip.Addr]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || slices.Contains(fields, "FAILED") || slices.Contains(fields, "INCOMPLETE") {
+			continue
+		}
+		ip, err := netip.ParseAddr(fields[0])
+		if err != nil || !ip.Is6() || ip.Is4In6() || !ip.IsGlobalUnicast() {
+			continue
+		}
+		// 指定 dev 后，部分 ip 版本会省略输出中的接口名。
+		if i := slices.Index(fields, "dev"); i >= 0 && (i+1 == len(fields) || fields[i+1] != lanIf) {
+			continue
+		}
+		if i := slices.Index(fields, "lladdr"); i >= 0 && i+1 < len(fields) {
+			neighbors[ip] = strings.ToLower(fields[i+1])
+		}
+	}
+	return neighbors
 }
 
 func procStats(env Env, pid string) (rss, uptime int) {

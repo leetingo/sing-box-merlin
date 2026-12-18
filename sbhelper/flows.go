@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -35,7 +36,7 @@ func flowRule(rule string) string {
 		return "compound"
 	}
 	key, _, _ := strings.Cut(match, "=")
-	switch key {
+	switch strings.TrimPrefix(key, "!") {
 	case "rule_set":
 		return "ruleset"
 	case "domain", "domain_suffix", "domain_keyword", "domain_regex", "domain/domain_suffix":
@@ -55,6 +56,50 @@ func flowRule(rule string) string {
 	}
 }
 
+func flowSources(clients []any, in StatusInput) map[netip.Addr]string {
+	// 邻居表只用于关联设备，不把临时 IPv6 地址加入页面的地址列表。
+	sources := map[netip.Addr]string{}
+	for _, value := range strings.Fields(in.Clients) {
+		if ip, err := netip.ParseAddr(value); err == nil {
+			sources[ip.Unmap()] = ip.String()
+		}
+	}
+	byMAC := map[string]string{}
+	for _, c := range clients {
+		client := obj(c)
+		ip, err := netip.ParseAddr(str(client["ip"]))
+		if err != nil {
+			continue
+		}
+		source := ip.String()
+		sources[ip.Unmap()] = source
+		if len(in.neighbors) == 0 || !ip.Is4() {
+			continue
+		}
+		mac, err := net.ParseMAC(str(client["mac"]))
+		if err != nil || len(mac) != 6 {
+			continue
+		}
+		// 设备表中租约排在 ARP 记录之前。同一 MAC 优先使用租约地址。
+		key := mac.String()
+		if key != "00:00:00:00:00:00" && byMAC[key] == "" {
+			byMAC[key] = source
+		}
+	}
+	for ip, mac := range in.neighbors {
+		if known, ok := byMAC[mac]; ok {
+			sources[ip] = known
+		}
+	}
+	for _, ip := range in.localAddrs {
+		sources[ip.Unmap()] = "router"
+	}
+	if ip, err := netip.ParseAddr(in.APIHost); err == nil {
+		sources[ip.Unmap()] = "router"
+	}
+	return sources
+}
+
 func connectionSnapshot(data []byte, cfg M, clients []any, in StatusInput) (int, []connectionFlow) {
 	var api struct {
 		Connections []struct {
@@ -67,21 +112,7 @@ func connectionSnapshot(data []byte, cfg M, clients []any, in StatusInput) (int,
 		return 0, nil
 	}
 
-	// 只公开设备表或接管列表中已有的地址。其余来源合并统计。
-	sources := map[netip.Addr]string{}
-	addresses := strings.Fields(in.Clients)
-	for _, c := range clients {
-		addresses = append(addresses, str(obj(c)["ip"]))
-	}
-	for _, value := range addresses {
-		if ip, err := netip.ParseAddr(value); err == nil {
-			sources[ip.Unmap()] = ip.String()
-		}
-	}
-	if ip, err := netip.ParseAddr(in.APIHost); err == nil {
-		sources[ip.Unmap()] = "router"
-	}
-
+	sources := flowSources(clients, in)
 	tags := indexOutbounds(cfg)
 	counts := map[flowPath]int{}
 	for _, c := range api.Connections {
@@ -94,7 +125,7 @@ func connectionSnapshot(data []byte, cfg M, clients []any, in StatusInput) (int,
 			continue
 		}
 		ip, _ := netip.ParseAddr(c.Metadata.SourceIP)
-		ip = ip.Unmap()
+		ip = ip.WithZone("").Unmap()
 		source := sources[ip]
 		if ip.IsLoopback() {
 			source = "router"
